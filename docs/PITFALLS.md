@@ -224,6 +224,19 @@ GUI 里看起来像"聊天记录没了"，飞书镜像也一起哑掉。**字节
 排查顺序要固定：**先确认能连上（端口）→ 再确认这条会话读得出来（帧结构/事件类型）→ 最后才是业务逻辑**。
 只修一个，另一个会立刻把症状换成新的（我们这次就是这样：端口修好之后才发现会话读不出来）。
 
+**29. 配置文件带 BOM → 配置静默变空 → 飞书报 `10003 invalid param`**
+
+`bridge-config.json` 用 PowerShell 5.1 的 `Set-Content -Encoding UTF8` 改过就会**带 BOM**，
+`JSON.parse` 直接抛。旧代码 `catch { return {} }` 把错误吞了，于是 app_id / chat_id 全空，
+飞书只回一句 `tenant_access_token 10003 invalid param`——看起来像"密钥错了"，其实是"配置没读到"。
+
+→ 两处都改：读配置时 `replace(/^\uFEFF/, '')`，**并且解析失败要打一行日志**，不要静默降级。
+   写文件用 `[System.IO.File]::WriteAllText(path, text, New-Object System.Text.UTF8Encoding($false))`。
+
+**30. 代码里别留真实的 `cli_` / `oc_` / 会话 id**
+要发公开仓库，就得让 `feishuAppId` / `chatId` **只能从配置或环境变量来**，缺了直接打日志说明缺哪个。
+我们之前把 app_id 和群 id 写死在代码里，等于把自己的应用和群一起公开了（已改，但 git 历史里还在）。
+
 ---
 
 ## 交付前自检清单

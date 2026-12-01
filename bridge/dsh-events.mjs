@@ -8,9 +8,12 @@
 //   回答   → POST /api/$events/result { clientId, eventId, outcome:{ kind:'result', value } }
 
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { authCookie, authority, call } from './dsh-api.mjs'
 
-const require = createRequire('C:/Users/kaiji/.dsh/profiles/node_modules/')
+// ws 装在 DSH 自己的 profile 里（桥不另装依赖）；index.js 里是 WS 的 CommonJS 主入口
+const require = createRequire(join(homedir(), '.dsh', 'profiles', 'node_modules') + (process.platform === 'win32' ? '\\' : '/'))
 const WebSocket = require('ws')
 
 /** 连上 mux、开 $events 流；每帧回调。返回 { close }。 */

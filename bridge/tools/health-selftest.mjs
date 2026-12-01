@@ -23,7 +23,8 @@ const DUMP = join(HERE, 'mock-feishu.jsonl')
 const TEST_STATE = join(HERE, 'test-state.json')
 const TEST_FEISHU_STATE = join(HERE, 'test-feishu-state.json')
 const TEST_LOG = join(HERE, 'test-bridge.log')
-const SESSION = process.env.TEST_SESSION || 'session-6d421c38-5c6b-4c28-b29f-5d62bd4345ea'
+// 留空 = 让桥自己挑（最近在跑的那条）；要指定就 TEST_SESSION=<会话id>
+const SESSION = process.env.TEST_SESSION || ''
 
 const REAL = process.argv.includes('--real')
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))

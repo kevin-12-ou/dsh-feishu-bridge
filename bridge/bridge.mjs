@@ -31,16 +31,27 @@ const STATE_PATH = process.env.DSH_STATE || join(HERE, 'bridge-state.json')
 const FEISHU_STATE_PATH = process.env.DSH_FEISHU_STATE || join(HERE, 'feishu-state.json')
 const LOG_PATH = process.env.DSH_LOG || join(HERE, 'bridge.log')
 
-const APP_ID = 'cli_ab8121342c385cb9'
 const FEISHU_BASE = process.env.DSH_FEISHU_BASE || 'https://open.feishu.cn/open-apis'
 const CONFIG_PATH = join(HERE, 'bridge-config.json')
 
 function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) } catch { return {} }
+  try {
+    // 注意 BOM：PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会带 BOM，
+    // JSON.parse 直接抛 → 配置静默变成 {}（表现是「飞书报 10003 invalid param」）
+    return JSON.parse(readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (err) {
+    console.error(`bridge-config.json 读不出来（按空配置继续）：${err.message}`)
+    return {}
+  }
 }
 
 const CONFIG = readConfig()
-const DEFAULT_CHAT = process.env.DSH_CHAT_ID || CONFIG.chatId || 'oc_0cbeedf91f254afdc969e010fed125f7'
+// 飞书应用 id / 群 id 一律走配置（或环境变量），代码里不留真实值：
+// 这个仓库是要给别人看的，写死的 cli_/oc_ 等于把自己的应用和群一起公开了。
+const APP_ID = process.env.FEISHU_APP_ID || process.env.DSH_APP_ID || CONFIG.feishuAppId || ''
+const DEFAULT_CHAT = process.env.DSH_CHAT_ID || CONFIG.chatId || ''
+if (!APP_ID) console.error('缺 feishuAppId：bridge-config.json 里填 feishuAppId，或设环境变量 FEISHU_APP_ID')
+if (!DEFAULT_CHAT) console.error('缺 chatId：bridge-config.json 里填 chatId，或设环境变量 DSH_CHAT_ID')
 const INBOUND = CONFIG.inbound === true || process.env.DSH_INBOUND === '1'
 const SEEN_MAX = 200
 
