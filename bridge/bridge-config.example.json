@@ -1,0 +1,20 @@
+{
+  "_说明": "改这个文件就够。路径用双反斜杠。nodeExe/agentSecretsExe/pythonwExe 必须存在，否则守护起不来。",
+
+  "webHost": "127.0.0.1",
+  "webPort": 57239,
+
+  "feishuAppId": "cli_你的应用ID",
+  "chatId": "oc_镜像群的chat_id",
+  "sessionId": "",
+
+  "credentialsFile": "C:\\Users\\你的用户名\\.dsh\\.credentials.yaml",
+
+  "nodeExe": "C:\\Users\\你的用户名\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\node\\bin\\node.exe",
+  "pythonwExe": "C:\\Users\\你的用户名\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\pythonw.exe",
+  "agentSecretsExe": "C:\\Users\\你的用户名\\AppData\\Local\\AgentSecrets\\bin\\agent-secrets.exe",
+  "secretAlias": "feishu",
+
+  "inbound": true,
+  "inboundMode": "queue"
+}

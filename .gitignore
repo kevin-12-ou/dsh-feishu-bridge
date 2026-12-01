@@ -1,0 +1,19 @@
+# 本地配置（含 App ID / chat_id / 本机路径）
+bridge/bridge-config.json
+
+# 运行期产物
+bridge/logs/
+bridge/bridge.log
+bridge/bridge.log.1
+bridge/bridge-state.json
+bridge/bridge-state.json.tmp
+bridge/feishu-state.json
+bridge/supervisor.lock
+bridge/media/
+bridge/tools/*.jsonl
+bridge/tools/test-*.json
+bridge/tools/test-bridge.log
+
+# 别把密钥拷进仓库
+*.secret
+.credentials.yaml
