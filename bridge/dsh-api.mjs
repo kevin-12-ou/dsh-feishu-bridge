@@ -24,6 +24,8 @@ function readConfigFile() {
 }
 
 const CONFIG = readConfigFile()
+/** 自动发现开关：测试里要模拟「DSH 真的挂了」时必须关掉，否则钉死的死端口会被发现逻辑绕过。 */
+const AUTODISCOVER = process.env.DSH_WEB_AUTODISCOVER !== '0'
 /** 显式钉死的 authority；空串表示靠自动发现。 */
 const PINNED = (() => {
   const host = process.env.DSH_WEB_HOST || CONFIG.webHost || '127.0.0.1'
@@ -75,8 +77,10 @@ export async function ensureAuthority(opts = {}) {
       resolved = { host: PINNED.host, port: PINNED.port, via: 'pin' }
       return resolved
     }
+    if (!AUTODISCOVER) throw new Error(`dsh ${PINNED.host}:${PINNED.port} 连不上（已按 DSH_WEB_AUTODISCOVER=0 关掉自动发现）`)
     log(`钉死的 ${PINNED.host}:${PINNED.port} 连不上，转自动发现（DSH 重启会换端口，钉死的值可能过期）`)
   }
+  if (!AUTODISCOVER) throw new Error('没有可用的 dsh 端口（自动发现已关闭）')
 
   const knownPort = resolved?.port || 0
   const found = await discoverAuthority({ knownPort, sessionId: wantSessionId, log })
@@ -137,12 +141,7 @@ async function rpc(authorityText, method, args) {
  * 只重试一次：真下线了就按失败上报，不在这儿转圈。
  */
 export async function call(method, args) {
-  let current
-  try {
-    current = await ensureAuthority()
-  } catch (err) {
-    throw err
-  }
+  const current = await ensureAuthority()
   try {
     return await rpc(`${current.host}:${current.port}`, method, args)
   } catch (err) {

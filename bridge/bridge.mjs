@@ -1354,7 +1354,7 @@ if (process.argv.includes('--selfcheck')) {
         await sendNotice(
           token, chatId, '⚠️ 桥不健康',
           `连续 ${failures} 次失败（约 ${failures * 5} 秒）：\n\`${err.message}\`\n\n` +
-          '常见原因：DSH 桌面端关了 / 自动发现没找到端口 / 飞书接口临时故障。',
+          '常见原因：DSH 桌面端关了 / 端口连不上（自动发现没找到）/ 飞书接口临时故障。',
         ).catch(() => {})
       }
     }

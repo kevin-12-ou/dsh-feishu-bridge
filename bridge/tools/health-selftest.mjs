@@ -4,8 +4,9 @@
 //   node tools/health-selftest.mjs --real     # 对真群（真人可见的验收）
 //
 // 手法：
-//   · 桥指向死端口 57240 → 连续失败 → 应发「桥不健康」；
-//   · 40 秒后起 57240→57239 转发（假装 DSH 回来了）→ 应发「桥恢复正常」；
+//   · 桥指向死端口 57240 且关掉自动发现（DSH_WEB_AUTODISCOVER=0）→ 连续失败 → 应发「桥不健康」；
+//     （不关掉发现的话，桥会自己找到真 DSH，"挂掉"这个场景就演不出来了）
+//   · 40 秒后起 57240→<真端口> 转发（假装 DSH 回来了）→ 应发「桥恢复正常」；
 //   · 再用带 pendingQuestion 的临时 state 启动 → 应发「桥重启了，这题得回 GUI 答」。
 //
 // 无论哪种模式，state / log 都写在 tools/ 下，**不碰生产状态**。
@@ -22,7 +23,7 @@ const DUMP = join(HERE, 'mock-feishu.jsonl')
 const TEST_STATE = join(HERE, 'test-state.json')
 const TEST_FEISHU_STATE = join(HERE, 'test-feishu-state.json')
 const TEST_LOG = join(HERE, 'test-bridge.log')
-const SESSION = process.env.TEST_SESSION || 'session-00000000-0000-0000-0000-000000000000'
+const SESSION = process.env.TEST_SESSION || 'session-6d421c38-5c6b-4c28-b29f-5d62bd4345ea'
 
 const REAL = process.argv.includes('--real')
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
@@ -95,6 +96,11 @@ function report(label) {
 }
 
 async function main() {
+  // DSH 的端口是现挑的，这个自测要转发到「真端口」，所以先发现一次
+  const { discoverAuthority } = await import('../dsh-port.mjs')
+  const live = process.env.TEST_DSH_PORT || String((await discoverAuthority({})).port)
+  console.log(`（真 DSH 端口：${live}）`)
+
   if (!REAL) {
     writeFileSync(DUMP, '')
     launch([join(HERE, 'mock-feishu.mjs'), '57999', DUMP])
@@ -103,12 +109,12 @@ async function main() {
 
   console.log(`--- 场景 A：桥对端挂了（${REAL ? '真群' : '假飞书'}）---`)
   writeFileSync(TEST_STATE, JSON.stringify({ sessionId: SESSION, lastSeq: 0 }, null, 2))
-  launch([join(BRIDGE_DIR, 'bridge.mjs'), '--follow'], bridgeEnv({ DSH_WEB_PORT: '57240' }))
+  launch([join(BRIDGE_DIR, 'bridge.mjs'), '--follow'], bridgeEnv({ DSH_WEB_PORT: '57240', DSH_WEB_AUTODISCOVER: '0' }))
   await sleep(40000)
   for (const t of report()) console.log('   ', t)
 
   console.log('\n--- 场景 B：对端恢复 ---')
-  launch([join(HERE, 'fake-proxy.mjs'), '57240', '57239'])
+  launch([join(HERE, 'fake-proxy.mjs'), '57240', live])
   await sleep(25000)
   for (const t of report()) console.log('   ', t)
 
