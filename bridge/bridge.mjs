@@ -1306,16 +1306,23 @@ if (process.argv.includes('--selfcheck')) {
       'WebSocket 一断，那条提问通道就失效了，飞书这边再回也不会生效——回电脑点一下吧。',
     ).catch(() => {})
   }
+  // DSH 关着的这段时间里，发现失败是「预期内的事」，别每 5 秒刷一行：
+  // 第一次说一声，之后每分钟（12 次）说一次就够；顺带把次数记上，排障时一眼看出等了多久
+  let muxRetries = 0
   const startMux = () => {
     void (async () => {
       // 每次（重）连之前重新确认端口：DSH 重启后端口会变，旧地址只会 ECONNREFUSED
       try {
         await ensureAuthority({ force: true, log })
       } catch (err) {
-        log(`dsh 不可达：${err.message}（5 秒后重试）`)
+        muxRetries += 1
+        if (muxRetries === 1 || muxRetries % 12 === 0) {
+          log(`dsh 不可达：${err.message}（第 ${muxRetries} 次，5 秒后重试）`)
+        }
         setTimeout(startMux, 5000)
         return
       }
+      if (muxRetries > 0) { log(`dsh 回来了（等 ${muxRetries} 次重试）`); muxRetries = 0 }
       openEventStream(
         (frame) => {
           if (frame.type === 'ready') { muxClientId = frame.clientId; return }
@@ -1346,7 +1353,8 @@ if (process.argv.includes('--selfcheck')) {
       failures = 0
     } catch (err) {
       failures++
-      log(`error: ${err.message} (连续 ${failures} 次)`)
+      // 前 6 次逐条记（决定要不要喊人），之后每分钟一条，别把日志刷成一片
+      if (failures <= 6 || failures % 12 === 0) log(`error: ${err.message} (连续 ${failures} 次)`)
       const now = Date.now()
       if (failures >= 6 && now - lastAlertAt > 10 * 60 * 1000) {
         lastAlertAt = now
