@@ -170,3 +170,54 @@ node -e "…mint cookie…"   # 见 bridge/dsh-api.mjs 的 cookie()
 curl -H "cookie: <上面那串>" http://127.0.0.1:57239/api        # 期望 401/404（说明服务在、cookie 被识别到但路径不存在）
 node bridge.mjs --selfcheck
 ```
+
+---
+
+## 8. 卡片实体（cardkit）——局部更新 / 折叠面板
+
+发一张"能增量更新"的卡，要用**卡片实体**而不是直接发卡片 JSON：
+
+```http
+POST /open-apis/cardkit/v1/cards
+{ "type": "card_json", "data": "<卡片 JSON 字符串>" }
+→ { "data": { "card_id": "7714..." } }
+```
+
+卡片 JSON 里两处关键：
+
+```json
+{
+  "schema": "2.0",
+  "config": { "streaming_mode": true, "update_multi": true },
+  "body": { "elements": [
+    { "tag": "markdown", "element_id": "md", "content": "正文" },
+    { "tag": "collapsible_panel", "expanded": false,
+      "header": { "title": { "tag": "markdown", "content": "🛠 3 次工具调用" } },
+      "elements": [ { "tag": "markdown", "content": "..." } ] }
+  ] }
+}
+```
+
+发出去：`POST /im/v1/messages`，`msg_type: "interactive"`，
+`content: "{\"type\":\"card\",\"data\":{\"card_id\":\"...\"}}"`。
+
+之后只改某一个元素（正文或脚注），整张卡不重排：
+
+```http
+PUT /open-apis/cardkit/v1/cards/{card_id}/elements/{element_id}/content
+{ "content": "...", "sequence": 7 }
+```
+
+收尾关掉流式（`settings` 必须是**字符串**）：
+
+```http
+PATCH /open-apis/cardkit/v1/cards/{card_id}/settings
+{ "settings": "{\"config\":{\"streaming_mode\":false}}", "sequence": 99 }
+```
+
+踩过的三个坑：不开 `streaming_mode` → `300309`；`sequence` 不递增 → 拒绝；
+`settings` 传对象 → `9499`，`PUT` → 404。
+
+> 实测结论：即使用元素级更新，飞书客户端的重绘仍有明显顿挫（1.2s 一次"卡"），
+> 想"丝滑"到终端那样不现实。真实项目里我们放弃了逐字流式，改成"完成即整卡推送 +
+> 工具/思考折叠"。

@@ -100,6 +100,20 @@ export async function cancelSession(sessionId) {
   return call('session/cancel', { request: { sessionId } })
 }
 
+/** 给会话改名。 */
+export async function renameSession(sessionId, title) {
+  return call('session/rename', { request: { sessionId, title } })
+}
+
+/** 归档 / 取消归档（DSH 没有"删除会话"的 Remote，归档就是隐藏）。 */
+export async function archiveSession(sessionId) {
+  return call('workspace/archiveSession', { request: { sessionId } })
+}
+
+export async function unarchiveSession(sessionId) {
+  return call('workspace/unarchiveSession', { request: { sessionId } })
+}
+
 /** 可选模型目录（provider / model / 能力）。 */
 export async function modelCatalog() {
   return call('session/modelCatalog', {})
@@ -161,6 +175,7 @@ export function renderRecord(record) {
   if (ev.type === 'assistant/message') {
     const blocks = ev.data?.message?.content ?? []
     const text = blocks.filter(c => c.type === 'text').map(c => c.text).join('\n').trim()
+    const reasoning = blocks.filter(c => c.type === 'reasoning').map(c => c.text).join('\n').trim()
     const images = blocks.filter(c => c.type === 'image' && c.attachment).map(c => ({
       attachmentId: c.attachment.attachmentId,
       mediaType: c.attachment.mediaType,
@@ -168,7 +183,37 @@ export function renderRecord(record) {
       bytes: c.attachment.bytes,
     }))
     if (!text && images.length === 0) return null
-    return { role: 'assistant', text, seq: ev.seq, time: ev.time, images }
+    return { role: 'assistant', text, reasoning, seq: ev.seq, time: ev.time, images }
   }
   return null
+}
+
+/** 把 tool/call + tool/result 归到所属的 assistant 消息上（按 turn:step 配对）。 */
+export function collectTools(records) {
+  const byStep = new Map()
+  const bySeq = new Map()
+  const index = new Map()
+  for (const r of records) {
+    const ev = r.event
+    if (!ev?.data) continue
+    if (ev.type === 'tool/call') {
+      const key = `${ev.data.turn}:${ev.data.step}`
+      const t = {
+        callId: ev.data.callId,
+        name: ev.data.name,
+        args: String(ev.data.arguments || '').replace(/\s+/g, ' ').slice(0, 120),
+        ok: null,
+      }
+      if (!byStep.has(key)) byStep.set(key, [])
+      byStep.get(key).push(t)
+      index.set(ev.data.callId, t)
+    } else if (ev.type === 'tool/result') {
+      const t = index.get(ev.data.callId)
+      if (t) t.ok = !ev.data.error
+    } else if (ev.type === 'assistant/message') {
+      const tools = byStep.get(`${ev.data.turn}:${ev.data.step}`)
+      if (tools?.length) bySeq.set(ev.seq, tools)
+    }
+  }
+  return bySeq
 }

@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { listSessions, pageSession, promptSession, createSession, cancelSession, modelCatalog, selectModel, renderRecord } from './dsh-api.mjs'
+import { listSessions, pageSession, promptSession, createSession, cancelSession, modelCatalog, selectModel, renderRecord, collectTools, renameSession, archiveSession, unarchiveSession } from './dsh-api.mjs'
 import { openEventStream, resolveWaterfall, rejectWaterfall } from './dsh-events.mjs'
 import { extractText, shouldInject } from './inbound.mjs'
 
@@ -228,9 +228,56 @@ function cardText(item) {
 }
 
 /** Card 2.0：正文用 markdown 元素，代码块（```）能真正渲染。 */
+/** 用时 / 用量：脚注用，缺数据就不显示那一段。 */
+function fmtElapsed(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  return `${m}m${String(s % 60).padStart(2, '0')}s`
+}
+
+function fmtUsage(usage) {
+  if (!usage) return ''
+  const total = typeof usage.totalTokens === 'number' && usage.totalTokens > 0
+    ? usage.totalTokens
+    : (usage.inputTokens || usage.uncachedInputTokens || 0) + (usage.cacheReadTokens || 0) +
+      (usage.cacheWriteTokens || 0) + (usage.outputTokens || 0)
+  if (!total) return ''
+  return total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`
+}
+
 function buildCard2(item, sessionId, title = '', part = '') {
   const who = item.role === 'user' ? '你' : '我'
-  const foot = `DSH 镜像 · ${title || sessionId.slice(-12)}${part ? ` · ${part}` : ''}`
+  const timing = [fmtElapsed(item.elapsedMs), fmtUsage(item.usage)].filter(Boolean).join(' · ')
+  const foot = `DSH 镜像 · ${title || sessionId.slice(-12)}${part ? ` · ${part}` : ''}${timing ? ` · ⏱ ${timing}` : ''}`
+  const elements = [{ tag: 'markdown', content: cardText(item) }]
+
+  // 思考过程 / 工具调用都塞进折叠面板，默认收起，不刷屏
+  if (item.reasoning) {
+    elements.push({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { tag: 'markdown', content: `💭 思考过程（${item.reasoning.length} 字，点开看）` } },
+      elements: [{ tag: 'markdown', content: item.reasoning.slice(0, 3000) }],
+    })
+  }
+  if (item.tools?.length) {
+    const okCount = item.tools.filter(t => t.ok === true).length
+    const failCount = item.tools.filter(t => t.ok === false).length
+    const summary = `🛠 ${item.tools.length} 次工具调用` + (failCount ? ` · ${failCount} 失败` : '') + `（${okCount} 成功）`
+    elements.push({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { tag: 'markdown', content: summary } },
+      elements: item.tools.map(t => ({
+        tag: 'markdown',
+        content: `${t.ok === false ? '❌' : t.ok === true ? '✅' : '•'} \`${t.name}\`${t.args ? ` · ${t.args}` : ''}`,
+      })),
+    })
+  }
+
+  elements.push({ tag: 'markdown', content: `<font color='grey'>${foot}</font>` })
   return {
     schema: '2.0',
     config: { update_multi: true },
@@ -238,19 +285,15 @@ function buildCard2(item, sessionId, title = '', part = '') {
       template: item.role === 'user' ? 'green' : 'blue',
       title: { tag: 'plain_text', content: `${who} · ${hhmm(item.time)}${part ? ` (${part})` : ''}` },
     },
-    body: {
-      elements: [
-        { tag: 'markdown', content: cardText(item) },
-        { tag: 'markdown', content: `<font color='grey'>${foot}</font>` },
-      ],
-    },
+    body: { elements },
   }
 }
 
 /** Card v1 兜底：老 schema，lark_md 不渲染 ``` 代码块，但一定能发出去。 */
 function buildCard1(item, sessionId, title = '', part = '') {
   const who = item.role === 'user' ? '你' : '我'
-  const foot = `DSH 镜像 · ${title || sessionId.slice(-12)}${part ? ` · ${part}` : ''}`
+  const timing = [fmtElapsed(item.elapsedMs), fmtUsage(item.usage)].filter(Boolean).join(' · ')
+  const foot = `DSH 镜像 · ${title || sessionId.slice(-12)}${part ? ` · ${part}` : ''}${timing ? ` · ⏱ ${timing}` : ''}`
   return {
     config: { wide_screen_mode: true },
     header: {
@@ -361,6 +404,69 @@ async function recentTurns(items, sessionId, turns = 5) {
 
 async function handleCommand(text, token, chatId, state) {
   const trimmed = text.trim()
+  // ---- 改名 ----
+  const renameHit = /^改名\s+(.+)$/.exec(trimmed)
+  if (renameHit) {
+    const sid = process.env.DSH_SESSION || state.sessionId || CONFIG.sessionId
+    const title = renameHit[1].trim()
+    try {
+      await renameSession(sid, title)
+      await sendNotice(token, chatId, '改好了', `这条会话现在叫「${title}」。`)
+      log(`command: rename -> ${title}`)
+    } catch (err) {
+      await sendNotice(token, chatId, '改名失败', `\`${err.message}\``)
+    }
+    return true
+  }
+
+  // ---- 归档 ----
+  if (/^(归档|archive)$/i.test(trimmed)) {
+    const sid = process.env.DSH_SESSION || state.sessionId || CONFIG.sessionId
+    try {
+      await archiveSession(sid)
+      await sendNotice(token, chatId, '已归档', `会话 \`${String(sid).slice(-12)}\` 已归档——列表里不再显示，用「归档列表」→「恢复 N」能捞回来。`)
+      log(`command: archive -> ${sid}`)
+    } catch (err) {
+      await sendNotice(token, chatId, '归档失败', `\`${err.message}\``)
+    }
+    return true
+  }
+
+  // ---- 归档列表 ----
+  if (/^(归档列表|已归档|看归档)$/.test(trimmed)) {
+    const { archived } = workspaceFilters()
+    const items = await listSessions()
+    const list = items.filter(s => archived.has(s.sessionId))
+    state.archivedChoices = list.map(s => ({ id: s.sessionId, title: sessionTitle(s) }))
+    writeState(state)
+    if (!list.length) {
+      await sendNotice(token, chatId, '没有归档的会话', '现在一条都没归档。')
+      return true
+    }
+    const lines = list.slice(0, 10).map((s, i) => `${i + 1}. **${sessionTitle(s)}** · \`${s.sessionId.slice(-12)}\``)
+    await sendNotice(token, chatId, `已归档（${list.length} 条）`, `${lines.join('\n')}\n\n回 \`恢复 1\` 之类把它捞回来。`)
+    log(`command: archived list -> ${list.length}`)
+    return true
+  }
+
+  // ---- 恢复 ----
+  const restoreHit = /^恢复\s*(\d{1,3})$/.exec(trimmed)
+  if (restoreHit) {
+    const idx = Number(restoreHit[1]) - 1
+    const choice = (state.archivedChoices || [])[idx]
+    if (!choice) {
+      await sendNotice(token, chatId, '没有这个编号', '先发「归档列表」拿一份清单。')
+      return true
+    }
+    try {
+      await unarchiveSession(choice.id)
+      await sendNotice(token, chatId, '已恢复', `「${choice.title}」回到列表里了。`)
+      log(`command: unarchive -> ${choice.id}`)
+    } catch (err) {
+      await sendNotice(token, chatId, '恢复失败', `\`${err.message}\``)
+    }
+    return true
+  }
 
   // ---- 发文件 ----
   const fileHit = FILE_RE.exec(trimmed)
@@ -767,10 +873,26 @@ async function pumpOutbound(session, token, chatId, state) {
     writeState(state)
   }
 
-  const records = await pageSession(sid, head, 20)
+  const records = await pageSession(sid, head, 50)
+  const toolMap = collectTools(records)
+  // 这一轮什么时候开始的：用 turn/start 的时间戳算"思考总时长"
+  const turnStart = new Map()
+  for (const r of records) {
+    if (r.event?.type === 'turn/start') turnStart.set(r.event.data?.turn, r.event.time)
+  }
   const fresh = records
     .map(renderRecord)
     .filter(Boolean)
+    .map(item => {
+      const extra = {}
+      if (toolMap.has(item.seq)) extra.tools = toolMap.get(item.seq)
+      const ev = records.find(r => r.event?.seq === item.seq)?.event
+      const turn = ev?.data?.turn
+      const startedAt = turn !== undefined ? turnStart.get(turn) : undefined
+      if (startedAt && item.time) extra.elapsedMs = Math.max(0, item.time - startedAt)
+      if (ev?.data?.usage) extra.usage = ev.data.usage
+      return { ...item, ...extra }
+    })
     .filter(item => item.seq > Math.max(state.lastSeq, lastPushedSeq))
     .sort((a, b) => a.seq - b.seq)
   if (fresh.length === 0) {
@@ -924,7 +1046,6 @@ async function pump(once) {
   const session = await pickSession(state)
   const token = await feishuToken()
   const chatId = process.env.DSH_CHAT_ID || DEFAULT_CHAT
-  if (!chatId) throw new Error('bridge-config.json 里没填 chatId')
   const pushed = await pumpOutbound(session, token, chatId, state)
   await pumpQuestions(session, token, chatId, state)
   const injected = await pumpInbound(token, chatId, state)
@@ -1062,6 +1183,27 @@ function selfcheck() {
   const bigCard = JSON.stringify(buildCard2({ role: 'assistant', text: 'x'.repeat(CARD_MAX_CHARS), time: Date.now() }, 'session-abcdef123456', '一个挺长的会话标题'))
   eq('满长卡片 < 30KB', Buffer.byteLength(bigCard, 'utf8') < 30 * 1024, true)
   eq('会话标题不再截断', sessionTitle({ projections: { values: { title: 'A'.repeat(80) } } }).length, 80)
+
+  // 11. 脚注要有"用时 / 用量"（#54 用户要求）
+  const timed = JSON.stringify(buildCard2({
+    role: 'assistant', text: '正文', time: Date.now(), elapsedMs: 41000,
+    usage: { inputTokens: 1200, outputTokens: 800, totalTokens: 12000, cacheReadTokens: 10000 },
+  }, 'session-abcdef123456', '标题'))
+  eq('用时在脚注里', timed.includes('41s'), true)
+  eq('用量在脚注里', timed.includes('12.0k tok'), true)
+  eq('没有数据就不硬编', JSON.stringify(buildCard2({ role: 'assistant', text: 'x', time: Date.now() }, 'session-abcdef123456', 'T')).includes('⏱'), false)
+
+  // 10. #2 工具调用 / 思考过程必须进折叠面板，不能平铺刷屏
+  const withTools = JSON.stringify(buildCard2({
+    role: 'assistant', text: '正文', time: Date.now(),
+    reasoning: '先看看文件',
+    tools: [{ name: 'read_file', args: 'x.md', ok: true }, { name: 'pwsh', args: 'ls', ok: false }],
+  }, 'session-abcdef123456', '标题'))
+  eq('有折叠面板', withTools.includes('collapsible_panel'), true)
+  eq('面板默认收起', withTools.includes('"expanded":false'), true)
+  eq('工具数量对', withTools.includes('2 次工具调用'), true)
+  eq('失败数对', withTools.includes('1 失败'), true)
+  eq('思考也在面板里', withTools.includes('思考过程'), true)
 
   const failed = checks.filter(c => !c.ok)
   for (const c of checks) console.log(`${c.ok ? 'ok  ' : 'FAIL'} ${c.name}`)

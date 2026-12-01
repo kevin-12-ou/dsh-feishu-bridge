@@ -121,6 +121,40 @@ DSH 会发 `session/request_permission` 然后一直等。飞书端如果接不�
 `auto` 是另一套 Auto review integration（需显式安装）。配置里只有
 `read-only` / `workspace-write` / `danger-full-access` 三个"沙箱 + 审批"组合。
 
+### F. 卡片进阶（实体 / 折叠 / 整卡替换的手感）
+
+**22. 整卡 PATCH 会"卡"，而且高频更新会打断客户端动画**
+`PATCH /im/v1/messages/{id}` 是**整卡替换**：客户端要重算高度、重排版、重绘。
+1.2 秒一次意味着"上一次绘制还没结束就被下一次打断"，看起来一顿一顿的（实测被用户否掉）。
+
+→ 要么用**卡片实体 + 元素级更新**（见 23），要么干脆别做流式，改**分块发消息**。
+
+**23. 卡片实体做局部更新，必须建卡时打开 streaming mode**
+`POST /cardkit/v1/cards` 里 `config.streaming_mode: true`，否则
+`PUT /cardkit/v1/cards/{card_id}/elements/{element_id}/content` 返回：
+
+```
+{ "code": 300309, "msg": "ErrMsg: streaming mode is closed" }
+```
+
+元素上要有 `element_id`，每次更新的 `sequence` 必须严格递增。收尾关流式要用**字符串**：
+
+```
+PATCH /cardkit/v1/cards/{card_id}/settings
+{ "settings": "{\"config\":{\"streaming_mode\":false}}", "sequence": N }
+```
+
+传对象会报 `9499 Invalid parameter type in json: Settings`，`PUT` 同路径直接 404。
+
+**24. 想"能看到但不刷屏"，折叠面板是唯一像样的解法**
+卡片 2.0 的 `collapsible_panel`（`expanded: false`）能把工具调用、思考过程收起来，
+一行标题显示数量，点开才展开。比"全量推送"和"完全不推"都强。
+
+**25. DSH 没有"删除会话"的 API**
+`session/*` 里没有 delete，`workspace/delete` 删的是**工作区**。
+能做的只有 `workspace/archiveSession` / `unarchiveSession`（归档 = 从列表隐藏，文件还在）。
+真要物理删除得动 `~\.dsh\sessions\` 目录，会破坏会话索引，不建议。
+
 ---
 
 ## 交付前自检清单
