@@ -208,7 +208,7 @@ GUI 里看起来像"聊天记录没了"，飞书镜像也一起哑掉。**字节
 → 重写照抄 DSH 的切法：第 1 帧只放 header 一行，其余按**整行**切块再压，每帧独立可解。
    修旧文件时先按魔数 `28 B5 2F FD` 逐帧扫出来、把所有明文拼回去，再按上面的规则重新切帧；
    写盘前校验"重排前后明文逐字节相同"，并且留 `.bak-*` 备份。
-   成品工具：`dsh-history\reframe.mjs --check` / `--fix-all --apply`（见下）。
+   成品工具：`bridge/tools/reframe.mjs`（`--check` 体检 / `--fix <id前缀> --apply` / `--fix-all --apply`）。
 
 **28. 两个坑会互相掩盖**
 
