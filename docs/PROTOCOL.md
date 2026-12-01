@@ -156,7 +156,9 @@ POST /api/$events/result
 
 ## 6. 端口与 profile 的坑
 
-- 桌面端默认 `127.0.0.1:57239`；**换端口桥就瞎了**
+- 桌面端的 `webServer` 是 `listen(0)`：**端口每次启动现挑**（实测 `57239` → `46795`）。
+  桥不写死端口，`dsh-port.mjs` 用 netstat + 签名 cookie 探测自动发现（见 PITFALLS 26）
+- cookie 的签名体里含 `authority`，**端口一变必须重签**，否则 401
 - `acp` profile 的 `session/list` 在本机会报 `Internal error`（和桌面端共享会话目录、格式不同），
   所以**别用 ACP 那条路做"列 GUI 会话"**，直接走 HTTP
 

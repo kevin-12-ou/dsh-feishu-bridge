@@ -8,19 +8,15 @@
 //   回答   → POST /api/$events/result { clientId, eventId, outcome:{ kind:'result', value } }
 
 import { createRequire } from 'node:module'
-import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { authCookie, AUTHORITY, call } from './dsh-api.mjs'
+import { authCookie, authority, call } from './dsh-api.mjs'
 
-const KIT = (() => { try { return JSON.parse(readFileSync(new URL('./bridge-config.json', import.meta.url), 'utf8')) } catch { return {} } })()
-const PROFILE_MODULES = join(KIT.dshHome || join(homedir(), '.dsh'), 'profiles', 'node_modules', 'x.js')
-const require = createRequire(PROFILE_MODULES)
+const require = createRequire('C:/Users/kaiji/.dsh/profiles/node_modules/')
 const WebSocket = require('ws')
 
 /** 连上 mux、开 $events 流；每帧回调。返回 { close }。 */
 export function openEventStream(onFrame, onLog = () => {}, onClose = () => {}) {
-  const ws = new WebSocket(`ws://${AUTHORITY}/api/remote.mux`, { headers: { cookie: authCookie() } })
+  // 端口是每次现挑的：调用方先 await ensureAuthority()，这里只读当前值
+  const ws = new WebSocket(`ws://${authority()}/api/remote.mux`, { headers: { cookie: authCookie() } })
   let ready = false
 
   ws.on('open', () => {

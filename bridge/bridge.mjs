@@ -18,8 +18,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { listSessions, pageSession, promptSession, createSession, cancelSession, modelCatalog, selectModel, renderRecord, collectTools, renameSession, archiveSession, unarchiveSession } from './dsh-api.mjs'
+import { listSessions, pageSession, promptSession, createSession, cancelSession, modelCatalog, selectModel, renderRecord, collectTools, renameSession, archiveSession, unarchiveSession, ensureAuthority, expectSession, authority } from './dsh-api.mjs'
 import { openEventStream, resolveWaterfall, rejectWaterfall } from './dsh-events.mjs'
+import { parseNetstat, rankCandidates } from './dsh-port.mjs'
 import { extractText, shouldInject } from './inbound.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -30,7 +31,7 @@ const STATE_PATH = process.env.DSH_STATE || join(HERE, 'bridge-state.json')
 const FEISHU_STATE_PATH = process.env.DSH_FEISHU_STATE || join(HERE, 'feishu-state.json')
 const LOG_PATH = process.env.DSH_LOG || join(HERE, 'bridge.log')
 
-const APP_ID = readConfig().feishuAppId || process.env.DSH_APP_ID || ''
+const APP_ID = 'cli_ab8121342c385cb9'
 const FEISHU_BASE = process.env.DSH_FEISHU_BASE || 'https://open.feishu.cn/open-apis'
 const CONFIG_PATH = join(HERE, 'bridge-config.json')
 
@@ -39,9 +40,13 @@ function readConfig() {
 }
 
 const CONFIG = readConfig()
-const DEFAULT_CHAT = process.env.DSH_CHAT_ID || CONFIG.chatId || ''
+const DEFAULT_CHAT = process.env.DSH_CHAT_ID || CONFIG.chatId || 'oc_0cbeedf91f254afdc969e010fed125f7'
 const INBOUND = CONFIG.inbound === true || process.env.DSH_INBOUND === '1'
 const SEEN_MAX = 200
+
+// 让端口发现知道「要跟的是哪条会话」：同一个 home 下可能还开着别的 dsh web 实例
+// （比如命令行 `dsh --profile web` 默认 3080），会话列表里同样有这条会话。
+expectSession(process.env.DSH_SESSION || CONFIG.sessionId || '')
 
 const LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -1120,7 +1125,7 @@ async function cardTest() {
       '- 列表项二',
     ].join('\n'),
   }
-  const kind = await sendCard(token, chatId, sample, 'session-demo')
+  const kind = await sendCard(token, chatId, sample, 'session-6d421c38')
   console.log(`sent as ${kind}`)
 }
 
@@ -1205,6 +1210,23 @@ function selfcheck() {
   eq('失败数对', withTools.includes('1 失败'), true)
   eq('思考也在面板里', withTools.includes('思考过程'), true)
 
+  // 12. 端口自动发现（#55）：DSH 端口每次启动现挑，写死一个必瞎
+  const fakeNetstat = [
+    '  TCP    0.0.0.0:3080           0.0.0.0:0              LISTENING       26312',
+    '  TCP    127.0.0.1:3080         0.0.0.0:0              LISTENING       26312',
+    '  TCP    127.0.0.1:46795        0.0.0.0:0              LISTENING       9936',
+    '  TCP    127.0.0.1:17747        127.0.0.1:46795        ESTABLISHED     53032',
+    '  TCP    127.0.0.1:46795        127.0.0.1:17747        ESTABLISHED     9936',
+    '  TCP    [::1]:9000             [::]:0                 LISTENING       1234',
+  ].join('\r\n')
+  const ns = parseNetstat(fakeNetstat)
+  eq('只留 loopback 监听', ns.listeners.map(l => l.port), [3080, 46795])
+  const names = new Map([[9936, 'DeepSeekRuntime.exe'], [26312, 'node.exe'], [53032, 'DeepSeekRuntime.exe']])
+  const ranked = rankCandidates(ns, names)
+  eq('桌面端进程占的排第一', ranked.map(r => r.port), [46795, 3080])
+  eq('GUI 连着的那个能认出来', ranked[0].desktopPeers, 1)
+  eq('进程名认不出也照样列出全部', rankCandidates(ns, new Map([[26312, 'node.exe']])).length, 2)
+
   const failed = checks.filter(c => !c.ok)
   for (const c of checks) console.log(`${c.ok ? 'ok  ' : 'FAIL'} ${c.name}`)
   console.log(`\n${checks.length - failed.length}/${checks.length} passed`)
@@ -1265,6 +1287,9 @@ if (process.argv.includes('--selfcheck')) {
   process.exit(0)
 } else {
   log(`follow mode (inbound=${INBOUND})`)
+  // 先把 DSH 的端口找到（DSH 每次启动现挑，写死必瞎）：找不到也不退出，
+  // 下面的循环会每 5 秒重试，DSH 起来后自己接上。
+  try { await ensureAuthority({ log }) } catch (err) { log(`dsh 暂不可达：${err.message}`) }
   const token = await feishuToken()
   const chatId = process.env.DSH_CHAT_ID || DEFAULT_CHAT
   const boot = readState()
@@ -1282,17 +1307,27 @@ if (process.argv.includes('--selfcheck')) {
     ).catch(() => {})
   }
   const startMux = () => {
-    openEventStream(
-      (frame) => {
-        if (frame.type === 'ready') { muxClientId = frame.clientId; return }
-        if (frame.type === 'cancel') { pendingQuestion = null; pendingApproval = null; log('waterfall cancelled by host'); return }
-        if (frame.type === 'waterfall') {
-          onWaterfall(frame, token, chatId, readState()).catch(err => log(`waterfall failed: ${err.message}`))
-        }
-      },
-      (line) => log(line),
-      () => { log('mux closed, reconnect in 5s'); setTimeout(startMux, 5000) },
-    )
+    void (async () => {
+      // 每次（重）连之前重新确认端口：DSH 重启后端口会变，旧地址只会 ECONNREFUSED
+      try {
+        await ensureAuthority({ force: true, log })
+      } catch (err) {
+        log(`dsh 不可达：${err.message}（5 秒后重试）`)
+        setTimeout(startMux, 5000)
+        return
+      }
+      openEventStream(
+        (frame) => {
+          if (frame.type === 'ready') { muxClientId = frame.clientId; return }
+          if (frame.type === 'cancel') { pendingQuestion = null; pendingApproval = null; log('waterfall cancelled by host'); return }
+          if (frame.type === 'waterfall') {
+            onWaterfall(frame, token, chatId, readState()).catch(err => log(`waterfall failed: ${err.message}`))
+          }
+        },
+        (line) => log(line),
+        () => { log('mux closed, reconnect in 5s'); setTimeout(startMux, 5000) },
+      )
+    })()
   }
   startMux()
 
@@ -1319,7 +1354,7 @@ if (process.argv.includes('--selfcheck')) {
         await sendNotice(
           token, chatId, '⚠️ 桥不健康',
           `连续 ${failures} 次失败（约 ${failures * 5} 秒）：\n\`${err.message}\`\n\n` +
-          '常见原因：DSH 桌面端关了 / 端口变了 / 飞书接口临时故障。',
+          '常见原因：DSH 桌面端关了 / 自动发现没找到端口 / 飞书接口临时故障。',
         ).catch(() => {})
       }
     }

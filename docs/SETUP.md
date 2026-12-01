@@ -34,14 +34,14 @@ copy bridge-config.example.json bridge-config.json
 notepad bridge-config.json
 ```
 
-四个必填：
+三个必填（第四行是**可选**的钉死项）：
 
 | 字段 | 从哪来 |
 |---|---|
-| `webPort` | DSH 桌面端跑的端口，默认 `57239`（浏览器地址栏里那个） |
 | `feishuAppId` | 开放平台应用详情里的 `cli_xxx` |
 | `chatId` | 镜像群的 `oc_xxx`（见 `FEISHU-BOT.md` 第 4 步） |
 | `nodeExe` / `pythonwExe` / `agentSecretsExe` | 第 0 步查到的三个绝对路径 |
+| `webPort` | **可以不填（写 `0` 或删掉）**：DSH 每次启动端口都不一样，桥会自己发现；想钉死才填 |
 
 `sessionId` 留空 = 自动选"最近在跑的那条会话"；填了就固定那条。
 

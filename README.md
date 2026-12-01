@@ -5,7 +5,7 @@ DSH 的回复以卡片回到群里，两边看到的是**同一条会话**。
 
 ![飞书里的卡片](screenshots/feishu-card.jpg)
 
-> 不是另开一条机器人会话，是直接读本机 `127.0.0.1:57239` 那个 Web GUI 的会话事件。
+> 不是另开一条机器人会话，是直接读本机 DSH 桌面端的 Web GUI（`127.0.0.1`，**端口每次启动现挑，桥自己发现**）的会话事件。
 
 **目录**：[为什么写这个](#为什么写这个) · [它做什么](#它做什么) · [怎么用](#怎么用) ·
 [怎么工作](#怎么工作) · [安装](#安装) · [飞书指令](#在飞书里能发什么) ·
@@ -98,7 +98,7 @@ D:\work\demo\status.cmd      # 或者 node bridge/status.mjs
 
 ```
 手机飞书 ──┐
-           ├─→ 飞书开放平台 ──→ bridge（本机，每 5 秒轮询）──→ DSH Web GUI :57239
+           ├─→ 飞书开放平台 ──→ bridge（本机，每 5 秒轮询）──→ DSH Web GUI 127.0.0.1:<自动发现的端口>
 电脑 GUI ──┘                                            ←── 同一条会话
 ```
 
@@ -106,6 +106,12 @@ D:\work\demo\status.cmd      # 或者 node bridge/status.mjs
 
 1. **读**：`POST /api/session/page` 拿会话新事件，过滤掉系统注入，推到飞书。
 2. **写**：飞书来消息 → `POST /api/session/prompt` 注入同一条会话（忙时 `mode=steer` 插进当前轮）。
+
+**端口不用你配**：DSH 桌面端用 `listen(0)`，每次启动端口都不一样（实测 `57239` → `46795`）。
+桥每次连之前自己找：`netstat` 列出 loopback 监听 → 拿签名 cookie 逐个打 `session/list` →
+谁答得对谁是 DSH；连不上就重新发现一轮。只想手动看一眼时跑 `node tools/find-dsh-port.mjs`。
+真要钉死也行（`bridge-config.json` 的 `webPort`，或环境变量 `DSH_WEB_PORT`），但钉死的值
+在 DSH 重启后通常会过期，桥会自动转回发现模式。
 
 认证是自己签一个浏览器 cookie（密钥在 `~/.dsh/.credentials.yaml`），不用抓浏览器的 session。
 协议细节在 [docs/PROTOCOL.md](docs/PROTOCOL.md)——那部分是对着接口一条条试出来的，

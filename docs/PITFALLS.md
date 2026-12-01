@@ -157,9 +157,72 @@ PATCH /cardkit/v1/cards/{card_id}/settings
 
 ---
 
+## G. 两个"重启就废"的坑（2026-12-01 各踩一次）
+
+**26. DSH 的 Web 端口是**每次启动现挑**的，写死必瞎**
+
+desktop host 里 `webServer` 用 `listen(0)`，端口由系统分配（实测：`57239` → 重启后 `46795`）。
+桥要是写死一个端口，DSH 一重启就只剩这个循环：
+
+```
+mux error: connect ECONNREFUSED 127.0.0.1:57239     ← 每 5 秒一次，一直刷
+error: fetch failed (连续 153 次)
+```
+
+而**用户那边看到的只是"我在飞书发消息，它不回了"**——没有任何提示指向端口。
+
+→ 三种做法，从差到好：
+1. 写死端口（最早的做法）——重启就废；
+2. 钉死端口 + 让 DSH 也监听固定端口——治标，DSH 那次没监听成功你就连不上了；
+3. **自动发现**（现在用的）：`netstat -ano` 找 `127.0.0.1` 的 LISTENING，
+   拿签名 cookie 逐个打 `POST /api/session/list`，只有真 DSH 会回
+   `{"result":{"ok":true,...}}`；缓存上一次的端口并优先试它。
+   连不上（`ECONNREFUSED` / `fetch failed`）就重新发现一次再重试，**不需要人工介入**。
+
+细节点，全是实测出来的：
+
+- **cookie 里签了 authority**，端口一换必须重签（`{version, authority, issuedAt, expiresAt}` 的 HMAC），
+  否则 401。所以 cookie 要按 authority 缓存，不能全局缓存一个。
+- **同一个 home 下可能还开着一个 `dsh --profile web`（默认 3080）**，它也是合法 DSH，
+  会话列表里也有同一条会话。判据别用"有没有这条会话"，用 netstat 里现成的数据：
+  **谁的对端进程是 `DeepSeekRuntime.exe`**（GUI 的 renderer / network service 连着一个，
+  命令行实例一个都没有）。拿不到进程名时也别排除端口，全量并行探测即可。
+- **探测要并行、超时给宽**：串行探测会被机器上别的 loopback 服务（声卡驱动、加速器、
+  游戏反作弊）拖到几十秒；而 DSH 自己的 `session/list` 在 180 条会话时要 3～4 秒，
+  超时给 3 秒会把"慢"误判成"不在"。
+
+**27. 会话日志的帧结构一错，整个会话就从列表里消失**
+
+DSH 的会话文件是**多个 zstd 帧首尾相接**，硬性要求**第 0 帧恰好是那一行 header**
+（`dsh-session-persistence-jsonl` 的 `assertZstdHeaderFrame`）。
+任何"整文件解压→重新压成一整帧→写回"的脚本（最常见的批量打补丁手法）都会得到：
+
+```
+corrupt Zstandard session log: header frame failed validation:
+first frame is not exactly one header line
+```
+
+后果不是"打不开文件"，而是**这条会话直接从 `session/list` 里消失**（列表读取碰到就跳过），
+GUI 里看起来像"聊天记录没了"，飞书镜像也一起哑掉。**字节内容其实完好**，只是帧边界错了。
+
+→ 重写照抄 DSH 的切法：第 1 帧只放 header 一行，其余按**整行**切块再压，每帧独立可解。
+   修旧文件时先按魔数 `28 B5 2F FD` 逐帧扫出来、把所有明文拼回去，再按上面的规则重新切帧；
+   写盘前校验"重排前后明文逐字节相同"，并且留 `.bak-*` 备份。
+   成品工具：`dsh-history\reframe.mjs --check` / `--fix-all --apply`（见下）。
+
+**28. 两个坑会互相掩盖**
+
+端口错着的时候，桥根本读不到会话 —— 于是"会话日志坏了"这件事**根本不会出现在日志里**。
+排查顺序要固定：**先确认能连上（端口）→ 再确认这条会话读得出来（帧结构/事件类型）→ 最后才是业务逻辑**。
+只修一个，另一个会立刻把症状换成新的（我们这次就是这样：端口修好之后才发现会话读不出来）。
+
+---
+
 ## 交付前自检清单
 
 - [ ] `node bridge.mjs --selfcheck` 全绿
+- [ ] **重启 DSH 之后**：桥日志里是 `dsh 127.0.0.1:<新端口>（自动发现…）`，不是 `ECONNREFUSED`
+- [ ] `node tools/find-dsh-port.mjs` 能报出正确端口（排障用）
 - [ ] 计划任务 `Task To Run` 里路径完整（没有多余空格）
 - [ ] 任务"上次结果"= 0（不是 `-196608`）
 - [ ] 重启后 5 分钟内三个守护都起来

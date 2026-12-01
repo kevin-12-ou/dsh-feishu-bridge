@@ -5,59 +5,116 @@
 // 传输：POST /api/<namespace>/<method>，信封 {type:'client-request', rpcId, method, payload:{args}}。
 // 细节见 README.md。
 
-import { createHash, createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { signCookie, discoverAuthority } from './dsh-port.mjs'
 
-const HOST = process.env.DSH_WEB_HOST || '127.0.0.1'
-const PORT = process.env.DSH_WEB_PORT || '57239'
-export const AUTHORITY = `${HOST}:${PORT}`
-const CRED = join(homedir(), '.dsh', '.credentials.yaml')
+// DSH 的端口是每次启动现挑的（desktop host 用 listen(0)），所以这里**不能**写死。
+// 解析顺序见 dsh-port.mjs：env DSH_WEB_PORT → bridge-config.json 的 webPort → 自动发现。
+// 端口变了（DSH 重启）时，call() 会重新发现并重签 cookie 再重试一次。
+const HERE = dirname(fileURLToPath(import.meta.url))
 
-function b64url(buf) {
-  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-function secretBytes() {
-  const lines = readFileSync(CRED, 'utf8').split(/\r?\n/)
-  const start = lines.findIndex(l => /^ {2}client-connection\/browser-session:\s*$/.test(l))
-  if (start < 0) throw new Error('no client-connection/browser-session record in credentials')
-  let text
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^ {0,2}\S/.test(lines[i])) break
-    const m = /^\s+secret:\s*(\S+)\s*$/.exec(lines[i])
-    if (m) { text = m[1]; break }
+function readConfigFile() {
+  for (const p of [process.env.DSH_CONFIG, join(HERE, 'bridge-config.json')]) {
+    if (!p) continue
+    try { return JSON.parse(readFileSync(p, 'utf8')) } catch {}
   }
-  if (!text) throw new Error('no secret field in credentials')
-  const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (text.length % 4)) % 4)
-  const buf = Buffer.from(padded, 'base64')
-  if (buf.byteLength !== 32) throw new Error(`unexpected secret length ${buf.byteLength}`)
-  return buf
+  return {}
 }
 
-let cachedCookie = null
-export function authCookie() { return cookie() }
-function cookie() {
-  if (cachedCookie) return cachedCookie
-  const authority = AUTHORITY
-  const issuedAt = Date.now()
-  const expiresAt = issuedAt + 30 * 24 * 3600 * 1000
-  const body = b64url(Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }), 'utf8'))
-  const sig = b64url(createHmac('sha256', secretBytes()).update(body).digest())
-  const name = 'dsh-auth-' + b64url(createHash('sha256').update(authority).digest())
-  cachedCookie = `${name}=v1.${body}.${sig}`
-  return cachedCookie
+const CONFIG = readConfigFile()
+/** 显式钉死的 authority；空串表示靠自动发现。 */
+const PINNED = (() => {
+  const host = process.env.DSH_WEB_HOST || CONFIG.webHost || '127.0.0.1'
+  const raw = process.env.DSH_WEB_PORT ?? CONFIG.webPort
+  const port = Number(raw)
+  return raw !== undefined && raw !== null && raw !== '' && Number.isFinite(port) && port > 0 ? { host, port } : null
+})()
+
+/** 会话 id：自动发现时用来在多个 DSH 实例里挑「有这条会话」的那个。 */
+let wantSessionId = process.env.DSH_SESSION || CONFIG.sessionId || ''
+
+let resolved = null // { host, port, via: 'pin' | 'known' | 'auto' }
+const cookieCache = new Map()
+
+export function authority() {
+  if (resolved) return `${resolved.host}:${resolved.port}`
+  if (PINNED) return `${PINNED.host}:${PINNED.port}`
+  return '127.0.0.1:0' // 还没解析出来（只有解析前的日志会看到）
+}
+
+export function authorityInfo() { return resolved }
+
+/** 让调用方能声明"这条会话必须在对面的 DSH 里"（发现阶段做区分用）。 */
+export function expectSession(sessionId) { if (sessionId) wantSessionId = sessionId }
+
+function cookieFor(authorityText) {
+  const hit = cookieCache.get(authorityText)
+  if (hit) return hit
+  const cookie = signCookie(authorityText)
+  cookieCache.set(authorityText, cookie)
+  return cookie
+}
+
+export function authCookie() { return cookieFor(authority()) }
+
+/**
+ * 确保 authority 可用；force 时重新发现（端口可能被 DSH 重启换了）。
+ * @param {{force?:boolean, log?:(s:string)=>void}} opts
+ */
+export async function ensureAuthority(opts = {}) {
+  const { force = false, log = () => {} } = opts
+  if (resolved && !force) return resolved
+
+  // 钉死的端口先直接试一次：能通就不必去扫端口（也保证钉死的行为可预期）
+  if (PINNED) {
+    const ok = await probeAuthority(`${PINNED.host}:${PINNED.port}`)
+    if (ok) {
+      if (!resolved || resolved.port !== PINNED.port) log(`dsh ${PINNED.host}:${PINNED.port}（钉死：${process.env.DSH_WEB_PORT !== undefined ? 'DSH_WEB_PORT' : 'config.webPort'}）`)
+      resolved = { host: PINNED.host, port: PINNED.port, via: 'pin' }
+      return resolved
+    }
+    log(`钉死的 ${PINNED.host}:${PINNED.port} 连不上，转自动发现（DSH 重启会换端口，钉死的值可能过期）`)
+  }
+
+  const knownPort = resolved?.port || 0
+  const found = await discoverAuthority({ knownPort, sessionId: wantSessionId, log })
+  const moved = !resolved || resolved.port !== found.port
+  resolved = { host: '127.0.0.1', port: found.port, via: resolved ? 'known' : 'auto' }
+  // 只在「换了端口 / 第一次发现」时记一行，免得每 5 秒重连都往日志里灌一条
+  if (moved) log(`dsh 127.0.0.1:${found.port}（自动发现${found.hasSession ? '，有目标会话' : ''}）`)
+  return resolved
+}
+
+async function probeAuthority(authorityText) {
+  try {
+    const res = await fetch(`http://${authorityText}/api/session/list`, {
+      method: 'POST',
+      headers: { cookie: cookieFor(authorityText), 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'probe', method: 'session/list', payload: { args: { _request: {} } } }),
+      signal: AbortSignal.timeout(3000),
+    })
+    if (!res.ok) return false
+    const json = await res.json().catch(() => null)
+    return json?.result?.ok === true
+  } catch { return false }
+}
+
+function isTransportError(err) {
+  if (!err) return false
+  const code = err.code || err.cause?.code
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EHOSTUNREACH' || code === 'ETIMEDOUT') return true
+  return /fetch failed|socket hang up|other side closed/i.test(String(err.message || ''))
 }
 
 let rpcSeq = 0
 
-/** One unary Remote call. Resolves to result.value or throws with code/message. */
-export async function call(method, args) {
+async function rpc(authorityText, method, args) {
   const rpcId = `bridge-${process.pid}-${++rpcSeq}`
-  const res = await fetch(`http://${AUTHORITY}/api/${method}`, {
+  const res = await fetch(`http://${authorityText}/api/${method}`, {
     method: 'POST',
-    headers: { cookie: cookie(), 'content-type': 'application/json', accept: 'application/json' },
+    headers: { cookie: cookieFor(authorityText), 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } }),
   })
   const text = await res.text()
@@ -72,6 +129,27 @@ export async function call(method, args) {
     throw e
   }
   return result.value
+}
+
+/**
+ * One unary Remote call. Resolves to result.value or throws with code/message.
+ * 传输层挂了（DSH 重启换了端口 / 关了一会儿）→ 重新发现端口 + 重签 cookie，再试一次。
+ * 只重试一次：真下线了就按失败上报，不在这儿转圈。
+ */
+export async function call(method, args) {
+  let current
+  try {
+    current = await ensureAuthority()
+  } catch (err) {
+    throw err
+  }
+  try {
+    return await rpc(`${current.host}:${current.port}`, method, args)
+  } catch (err) {
+    if (!isTransportError(err)) throw err
+    const next = await ensureAuthority({ force: true })
+    return rpc(`${next.host}:${next.port}`, method, args)
+  }
 }
 
 export async function listSessions() {

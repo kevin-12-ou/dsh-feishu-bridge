@@ -1,8 +1,9 @@
 {
   "_说明": "改这个文件就够。路径用双反斜杠。nodeExe/agentSecretsExe/pythonwExe 必须存在，否则守护起不来。",
+  "_端口说明": "webPort 写 0（或不写）= 桥自己发现 DSH 的端口（推荐，DSH 每次启动端口都不一样）；只有想钉死才填具体数字。",
 
   "webHost": "127.0.0.1",
-  "webPort": 57239,
+  "webPort": 0,
 
   "feishuAppId": "cli_你的应用ID",
   "chatId": "oc_镜像群的chat_id",

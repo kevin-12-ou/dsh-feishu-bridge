@@ -13,6 +13,8 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const BASE = dirname(HERE)
 
 const DAEMONS = [
+  { name: 'bp-patrol', script: join(BASE, 'bp-patrol', 'supervisor.pyw'), logDir: join(BASE, 'bp-patrol', 'logs') },
+  { name: 'cc-connect', script: join(BASE, 'cc-connect', 'supervisor.pyw'), logDir: join(BASE, 'cc-connect', 'logs') },
   { name: 'dsh-bridge', script: join(HERE, 'supervisor.pyw'), logDir: join(HERE, 'logs') },
 ]
 
@@ -82,7 +84,7 @@ for (const d of DAEMONS) {
 }
 
 console.log('\n=== 计划任务 ===')
-for (const t of ['dsh-bridge']) {
+for (const t of ['bp-patrol', 'cc-connect', 'bp-patrol-watchdog']) {
   const out = ps(`$i = Get-ScheduledTaskInfo -TaskName '${t}'; "{0}|{1}|{2}" -f $i.LastRunTime, $i.LastTaskResult, $i.NextRunTime`).trim()
   const [last, result, next] = out.split('|')
   const bad = result !== undefined && result !== '0' && result !== '267009'
@@ -104,8 +106,9 @@ try {
 console.log('\n=== 日志尾巴（最近 3 条）===')
 const tails = [
   ['bridge', join(HERE, 'bridge.log')],
+  ['patrol', newestIn(join(BASE, 'bp-patrol', 'logs'), 'patrol-')],
+  ['cc-connect', join(BASE, 'cc-connect', 'logs', 'cc-connect.log')],
   ['bridge-stdout', join(HERE, 'logs', 'bridge.stdout.log')],
-  ['wrapper', join(HERE, 'logs', 'wrapper.log')],
 ]
 for (const [name, file] of tails) {
   if (!file || !existsSync(file)) { console.log(`${DIM}[${name}] 无日志${RESET}`); continue }
@@ -113,4 +116,4 @@ for (const [name, file] of tails) {
   for (const line of tail(file, 3)) console.log(`  ${line.slice(0, 150)}`)
 }
 
-console.log(`\n${DIM}桥依赖 DSH 桌面端（127.0.0.1:57239）：它关了桥每 5 秒重试，连续失败会往群里喊。${RESET}\n`)
+console.log(`\n${DIM}桥依赖 DSH 桌面端（端口每次启动现挑，桥自己发现）：它关了桥每 5 秒重试，连续失败会往群里喊。${RESET}\n`)
