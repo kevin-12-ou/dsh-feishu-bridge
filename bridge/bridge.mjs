@@ -18,9 +18,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { listSessions, pageSession, promptSession, createSession, cancelSession, modelCatalog, selectModel, renderRecord, collectTools, renameSession, archiveSession, unarchiveSession, ensureAuthority, expectSession, authority } from './dsh-api.mjs'
+import { listSessions, pageSession, promptSession, createSession, cancelSession, modelCatalog, selectModel, renderRecord, collectTools, renameSession, archiveSession, unarchiveSession, ensureAuthority, expectSession, authority, authorityInfo } from './dsh-api.mjs'
 import { openEventStream, resolveWaterfall, rejectWaterfall } from './dsh-events.mjs'
-import { parseNetstat, rankCandidates } from './dsh-port.mjs'
+import { parseNetstat, rankCandidates, selectAuthority } from './dsh-port.mjs'
 import { extractText, shouldInject } from './inbound.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -828,19 +828,41 @@ async function downloadImage(token, messageId, imageKey) {
   return file
 }
 
+/**
+ * 「会话不在这个实例里」= 桥连错了 DSH（机器上还开着别的实例，连接是通的、列表里没有这条）。
+ * 每 60 秒最多重新发现一次，别每 5 秒都去扫一遍端口。
+ */
+let lastWrongInstanceResolveAt = 0
+
 async function pickSession(state) {
-  const items = await listSessions()
+  let items = await listSessions()
   const wanted = process.env.DSH_SESSION || state?.sessionId || CONFIG.sessionId
-  if (wanted) {
-    const hit = items.find(s => s.sessionId === wanted || s.sessionId.startsWith(wanted))
-    if (!hit) throw new Error(`session ${wanted} not found in list`)
-    return hit
+  if (!wanted) {
+    const candidates = items.filter(s => !s.parentSessionId && !s.blank)
+    const running = candidates.find(s => s.running)
+    const pick = running ?? candidates.sort((a, b) => b.updatedAt - a.updatedAt)[0]
+    if (!pick) throw new Error('no candidate session')
+    return pick
   }
-  const candidates = items.filter(s => !s.parentSessionId && !s.blank)
-  const running = candidates.find(s => s.running)
-  const pick = running ?? candidates.sort((a, b) => b.updatedAt - a.updatedAt)[0]
-  if (!pick) throw new Error('no candidate session')
-  return pick
+
+  const find = (list) => list.find(s => s.sessionId === wanted || s.sessionId.startsWith(wanted))
+  let hit = find(items)
+  if (!hit && Date.now() - lastWrongInstanceResolveAt > 60 * 1000) {
+    // 换一个「确实有这条会话」的实例再找一次
+    lastWrongInstanceResolveAt = Date.now()
+    log(`当前实例（${authority()}）里没有会话 ${wanted}，重新找一个有它的实例`)
+    try {
+      await ensureAuthority({ force: true, requireSession: true, log })
+      items = await listSessions()
+      hit = find(items)
+    } catch (err) {
+      throw new Error(`${err.message}；桥配置的 sessionId 是 ${wanted}`)
+    }
+  }
+  if (!hit) {
+    throw new Error(`session ${wanted} 不在这台 DSH 里（当前 ${authority()}，共 ${items.length} 条会话）——检查 bridge-config.json 的 sessionId，或在飞书发「列出目前的 dsh 对话框」`)
+  }
+  return hit
 }
 
 function headSeq(session) {
@@ -923,7 +945,7 @@ async function pumpOutbound(session, token, chatId, state) {
     for (let i = 0; i < chunks.length; i++) {
       const part = chunks.length > 1 ? `${i + 1}/${chunks.length}` : ''
       const kind = await sendCard(token, chatId, { ...item, text: chunks[i] }, sid, title, part)
-      log(`pushed seq=${item.seq} role=${item.role} len=${chunks[i].length} as=${kind}${part ? ` part=${part}` : ''}`)
+      log(`pushed seq=${item.seq} role=${item.role} len=${chunks[i].length} as=${kind} tools=${item.tools?.length || 0}${part ? ` part=${part}` : ''}`)
     }
     for (const img of item.images || []) {
       try {
@@ -1238,6 +1260,16 @@ function selfcheck() {
   eq('GUI 连着的那个能认出来', ranked[0].desktopPeers, 1)
   eq('进程名认不出也照样列出全部', rankCandidates(ns, new Map([[26312, 'node.exe']])).length, 2)
 
+  // 13. 连对实例（#56）：机器上还开着 dsh --profile web（3080），它连接正常但列表里没有目标会话
+  const also = [
+    { port: 3080, hasSession: false, desktop: false, desktopPeers: 0 },
+    { port: 64217, hasSession: true, desktop: true, desktopPeers: 3 },
+  ]
+  eq('两个实例里挑有会话的', selectAuthority(also, { sessionId: 'x' })?.port, 64217)
+  eq('不许连没有目标会话的实例', selectAuthority([{ port: 3080, hasSession: false, desktop: false, desktopPeers: 0 }], { sessionId: 'x', requireSession: true }), null)
+  eq('没配会话时允许退而求其次', selectAuthority([{ port: 3080, hasSession: false, desktop: false, desktopPeers: 0 }], {})?.port, 3080)
+  eq('桌面实例优先于命令行实例', selectAuthority([{ port: 3080, hasSession: false, desktop: false, desktopPeers: 9 }, { port: 64217, hasSession: false, desktop: true, desktopPeers: 0 }], {})?.port, 64217)
+
   const failed = checks.filter(c => !c.ok)
   for (const c of checks) console.log(`${c.ok ? 'ok  ' : 'FAIL'} ${c.name}`)
   console.log(`\n${checks.length - failed.length}/${checks.length} passed`)
@@ -1320,6 +1352,9 @@ if (process.argv.includes('--selfcheck')) {
   // DSH 关着的这段时间里，发现失败是「预期内的事」，别每 5 秒刷一行：
   // 第一次说一声，之后每分钟（12 次）说一次就够；顺带把次数记上，排障时一眼看出等了多久
   let muxRetries = 0
+  // 事件流连在哪个端口上：pump 那边一旦发现「实例换了」，这条流就作废了（见下面的 checkMuxPort）
+  let muxPort = 0
+  let muxHandle = null
   const startMux = () => {
     void (async () => {
       // 每次（重）连之前重新确认端口：DSH 重启后端口会变，旧地址只会 ECONNREFUSED
@@ -1334,7 +1369,8 @@ if (process.argv.includes('--selfcheck')) {
         return
       }
       if (muxRetries > 0) { log(`dsh 回来了（等 ${muxRetries} 次重试）`); muxRetries = 0 }
-      openEventStream(
+      muxPort = authorityInfo()?.port || 0
+      muxHandle = openEventStream(
         (frame) => {
           if (frame.type === 'ready') { muxClientId = frame.clientId; return }
           if (frame.type === 'cancel') { pendingQuestion = null; pendingApproval = null; log('waterfall cancelled by host'); return }
@@ -1343,9 +1379,17 @@ if (process.argv.includes('--selfcheck')) {
           }
         },
         (line) => log(line),
-        () => { log('mux closed, reconnect in 5s'); setTimeout(startMux, 5000) },
+        () => { muxHandle = null; muxPort = 0; log('mux closed, reconnect in 5s'); setTimeout(startMux, 5000) },
       )
     })()
+  }
+  /** pump 那边可能把实例换掉了（连错实例），事件流得跟着换，否则提问/审批永远收不到 */
+  const checkMuxPort = () => {
+    const now = authorityInfo()?.port
+    if (now && muxPort && now !== muxPort) {
+      log(`dsh 实例换了（${muxPort} → ${now}），重连事件流`)
+      try { muxHandle?.close() } catch {}
+    }
   }
   startMux()
 
@@ -1356,6 +1400,7 @@ if (process.argv.includes('--selfcheck')) {
   for (;;) {
     try {
       await pump(false)
+      checkMuxPort()
       if (unhealthy) {
         unhealthy = false
         await sendNotice(token, chatId, '桥恢复正常', '刚才连续失败，现在能正常读写了。').catch(() => {})
@@ -1370,11 +1415,12 @@ if (process.argv.includes('--selfcheck')) {
       if (failures >= 6 && now - lastAlertAt > 10 * 60 * 1000) {
         lastAlertAt = now
         unhealthy = true
+        // 喊完记一行：不然「到底有没有提醒过用户」只能靠猜
         await sendNotice(
           token, chatId, '⚠️ 桥不健康',
           `连续 ${failures} 次失败（约 ${failures * 5} 秒）：\n\`${err.message}\`\n\n` +
-          '常见原因：DSH 桌面端关了 / 端口连不上（自动发现没找到）/ 飞书接口临时故障。',
-        ).catch(() => {})
+          '常见原因：DSH 桌面端关了 / 连错了实例（那台里没有这条会话）/ 飞书接口临时故障。',
+        ).then(() => log(`health alert sent (失败 ${failures} 次)`)).catch(e => log(`health alert failed: ${e.message}`))
       }
     }
     await new Promise(r => setTimeout(r, 5000))

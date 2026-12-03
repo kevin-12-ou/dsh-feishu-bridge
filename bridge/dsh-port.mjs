@@ -160,14 +160,43 @@ async function probe(port, sessionId, timeoutMs = 10000) {
 }
 
 /**
+ * 从探测结果里挑一个实例（纯函数，方便自检）。
+ * 排序：有目标会话 > 桌面端进程 > GUI 有连接 > 上次用过的端口 > 端口号小。
+ * `requireSession` 时只留「有目标会话」的，一个都没有就返回 null（= 宁可报错也别连错实例）。
+ * @param {{port:number, hasSession?:boolean, desktop?:boolean, desktopPeers?:number}[]} hits
+ * @param {{requireSession?:boolean, sessionId?:string, knownPort?:number}} opts
+ */
+export function selectAuthority(hits, opts = {}) {
+  const { requireSession = false, sessionId = '', knownPort = 0 } = opts
+  if (!hits.length) return null
+  let pool = hits
+  if (requireSession && sessionId) {
+    pool = hits.filter(h => h.hasSession)
+    if (!pool.length) return null
+  }
+  return [...pool].sort((a, b) =>
+    (Number(b.hasSession) - Number(a.hasSession))
+    || (Number(b.desktop) - Number(a.desktop))
+    || ((b.desktopPeers || 0) - (a.desktopPeers || 0))
+    || (Number(b.port === knownPort) - Number(a.port === knownPort))
+    || (a.port - b.port))[0]
+}
+
+/**
  * 发现当前活着的 DSH authority。
  * 全部候选**并行**探测：机器上别的 loopback 服务（声卡、加速器…）会一直挂着不回，
  * 串行探测能被它们拖到几十秒。
- * @param {{knownPort?:number, sessionId?:string, log?:(s:string)=>void, netstat?:object, names?:Map<number,string>}} opts
+ *
+ * `requireSession`：只认「会话列表里有目标会话」的实例。这一步是必须的——
+ * 机器上可能同时开着别的 DSH（比如命令行 `dsh --profile web` 默认 3080，或旧版本、
+ * 另一个 DSH_HOME 的实例），它们**连接完全正常**、`session/list` 也回 ok，
+ * 只是列表里没有你要的那条会话。不要求的后果：桥连上那个实例，
+ * 于是一直报 `session xxx not found in list`，而端口/连接看起来全是好的。
+ * @param {{knownPort?:number, sessionId?:string, requireSession?:boolean, log?:(s:string)=>void, netstat?:object, names?:Map<number,string>}} opts
  * @returns {Promise<{port:number, hasSession:boolean, candidates:number[]}>}
  */
 export async function discoverAuthority(opts = {}) {
-  const { knownPort = 0, sessionId = '', log = () => {} } = opts
+  const { knownPort = 0, sessionId = '', requireSession = false, log = () => {} } = opts
   const netstat = opts.netstat ?? parseNetstat(await run('netstat', ['-ano', '-p', 'tcp']))
   const names = opts.names ?? parseTasklist(await run('tasklist', ['/FO', 'CSV', '/NH']))
   const candidates = rankCandidates(netstat, names)
@@ -181,13 +210,11 @@ export async function discoverAuthority(opts = {}) {
     const tried = candidates.map(c => c.port)
     throw new Error(`没有找到活着的 DSH（试过 ${tried.length ? tried.join(', ') : '任何 loopback 端口'}）`)
   }
-  hits.sort((a, b) =>
-    (Number(b.hasSession) - Number(a.hasSession))
-    || (Number(b.desktop) - Number(a.desktop))
-    || (b.desktopPeers - a.desktopPeers)
-    || (Number(b.port === knownPort) - Number(a.port === knownPort))
-    || (a.port - b.port))
-  const best = hits[0]
+  const best = selectAuthority(hits, { requireSession, sessionId, knownPort })
+  if (!best) {
+    const detail = hits.map(h => `${h.port}（${h.count} 条会话${h.desktop ? '' : '，非桌面实例'}）`).join('、')
+    throw new Error(`活着的 DSH 里没有一条包含会话 ${sessionId}：${detail}`)
+  }
   if (hits.length > 1) log(`发现 ${hits.length} 个 DSH 实例（${hits.map(h => h.port).join(', ')}），用 ${best.port}`)
   return { port: best.port, hasSession: best.hasSession, candidates: hits.map(h => h.port) }
 }

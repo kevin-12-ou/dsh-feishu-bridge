@@ -63,46 +63,58 @@ export function authCookie() { return cookieFor(authority()) }
 
 /**
  * 确保 authority 可用；force 时重新发现（端口可能被 DSH 重启换了）。
- * @param {{force?:boolean, log?:(s:string)=>void}} opts
+ * `requireSession`：只接受「会话列表里有目标会话」的实例——机器上可能同时开着
+ * 另一个 DSH（连接完全正常，就是没有这条会话），不要求的话会一直报
+ * `session xxx not found in list`。
+ * @param {{force?:boolean, requireSession?:boolean, log?:(s:string)=>void}} opts
  */
 export async function ensureAuthority(opts = {}) {
   const { force = false, log = () => {} } = opts
+  // 知道要跟哪条会话时，默认就只认「有这个会话」的实例：
+  // 否则 DSH 正在启动的那几秒里，桥会连上机器上另一个 DSH 实例，
+  // 然后一直报 session ... not found in list（0026-2 那次事故）
+  const requireSession = opts.requireSession ?? Boolean(wantSessionId)
   if (resolved && !force) return resolved
 
   // 钉死的端口先直接试一次：能通就不必去扫端口（也保证钉死的行为可预期）
   if (PINNED) {
-    const ok = await probeAuthority(`${PINNED.host}:${PINNED.port}`)
-    if (ok) {
+    const probe = await probeAuthority(`${PINNED.host}:${PINNED.port}`, requireSession ? wantSessionId : '')
+    const usable = probe.ok && (!requireSession || probe.hasSession)
+    if (usable) {
       if (!resolved || resolved.port !== PINNED.port) log(`dsh ${PINNED.host}:${PINNED.port}（钉死：${process.env.DSH_WEB_PORT !== undefined ? 'DSH_WEB_PORT' : 'config.webPort'}）`)
-      resolved = { host: PINNED.host, port: PINNED.port, via: 'pin' }
+      resolved = { host: PINNED.host, port: PINNED.port, via: 'pin', hasSession: probe.hasSession }
       return resolved
     }
-    if (!AUTODISCOVER) throw new Error(`dsh ${PINNED.host}:${PINNED.port} 连不上（已按 DSH_WEB_AUTODISCOVER=0 关掉自动发现）`)
-    log(`钉死的 ${PINNED.host}:${PINNED.port} 连不上，转自动发现（DSH 重启会换端口，钉死的值可能过期）`)
+    if (probe.ok && requireSession) log(`钉死的 ${PINNED.host}:${PINNED.port} 在，但里面没有会话 ${wantSessionId}，转自动发现`)
+    else if (!AUTODISCOVER) throw new Error(`dsh ${PINNED.host}:${PINNED.port} 连不上（已按 DSH_WEB_AUTODISCOVER=0 关掉自动发现）`)
+    else log(`钉死的 ${PINNED.host}:${PINNED.port} 连不上，转自动发现（DSH 重启会换端口，钉死的值可能过期）`)
   }
   if (!AUTODISCOVER) throw new Error('没有可用的 dsh 端口（自动发现已关闭）')
 
   const knownPort = resolved?.port || 0
-  const found = await discoverAuthority({ knownPort, sessionId: wantSessionId, log })
+  const found = await discoverAuthority({ knownPort, sessionId: wantSessionId, requireSession, log })
   const moved = !resolved || resolved.port !== found.port
-  resolved = { host: '127.0.0.1', port: found.port, via: resolved ? 'known' : 'auto' }
+  resolved = { host: '127.0.0.1', port: found.port, via: resolved ? 'known' : 'auto', hasSession: found.hasSession }
   // 只在「换了端口 / 第一次发现」时记一行，免得每 5 秒重连都往日志里灌一条
   if (moved) log(`dsh 127.0.0.1:${found.port}（自动发现${found.hasSession ? '，有目标会话' : ''}）`)
   return resolved
 }
 
-async function probeAuthority(authorityText) {
+/** 只探测一个 authority：连得上吗？里面有目标会话吗？ */
+async function probeAuthority(authorityText, sessionId = '') {
   try {
     const res = await fetch(`http://${authorityText}/api/session/list`, {
       method: 'POST',
       headers: { cookie: cookieFor(authorityText), 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ type: 'client-request', rpcId: 'probe', method: 'session/list', payload: { args: { _request: {} } } }),
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(10000),
     })
-    if (!res.ok) return false
+    if (!res.ok) return { ok: false, hasSession: false }
     const json = await res.json().catch(() => null)
-    return json?.result?.ok === true
-  } catch { return false }
+    if (json?.result?.ok !== true) return { ok: false, hasSession: false }
+    const items = json.result.value?.items ?? []
+    return { ok: true, hasSession: sessionId ? items.some(s => (s.sessionId ?? s.id) === sessionId) : false, count: items.length }
+  } catch { return { ok: false, hasSession: false } }
 }
 
 function isTransportError(err) {
@@ -265,31 +277,86 @@ export function renderRecord(record) {
   return null
 }
 
-/** 把 tool/call + tool/result 归到所属的 assistant 消息上（按 turn:step 配对）。 */
+/** 把工具调用参数压成一行人话，别把原始 JSON 甩到飞书上。 */
+export function describeToolCall(name, raw) {
+  let args = {}
+  try {
+    args = typeof raw === 'string' ? JSON.parse(raw) : (raw || {})
+  } catch {
+    return String(raw || '').replace(/\s+/g, ' ').slice(0, 60)
+  }
+  const str = (v) => (typeof v === 'string' ? v : '')
+  const shortPath = (p) => {
+    const parts = str(p).split(/[\\/]/).filter(Boolean)
+    return parts.slice(-2).join('/')
+  }
+  const firstLine = (s) => str(s).split(/\r?\n/)[0].replace(/\s+/g, ' ').trim()
+  // `$node="C:\..."; Set-Location x` 这种前缀对看的人没意义，去掉再说
+  const stripAssign = (s) => s.replace(/^(\$\w+\s*=\s*("([^"]*)"|'([^']*)')\s*;?\s*)+/, '').trim()
+  const commandSummary = (s) => {
+    const raw = str(s).split(/\r?\n/).filter(l => l.trim())
+    const meaningful = (line) => {
+      const stripped = stripAssign(line.replace(/\s+/g, ' ').trim())
+      return stripped && stripped !== ';' ? stripped : ''
+    }
+    for (const line of raw) {
+      const m = meaningful(line)
+      if (m) return m.slice(0, 70)
+    }
+    return raw.length ? `（${raw.length} 行脚本）` : ''
+  }
+
+  const path = args.file_path || args.path || args.target
+  if (path) return shortPath(path)
+  if (args.command) return commandSummary(args.command)
+  if (args.url) {
+    try { const u = new URL(str(args.url)); return u.host + u.pathname.slice(0, 40) } catch { return str(args.url).slice(0, 60) }
+  }
+  if (args.query) return firstLine(args.query).slice(0, 60)
+  if (args.pattern) return `/${firstLine(args.pattern).slice(0, 40)}/`
+  if (args.content) return firstLine(args.content).slice(0, 60)
+
+  const firstString = Object.values(args).find(v => typeof v === 'string')
+  return firstString ? firstLine(firstString).slice(0, 60) : ''
+}
+
+/** 把 tool/call + tool/result 归到"这一轮里下一条真正有文字的 assistant 消息"上。
+ *
+ *  为什么不能按 turn:step 配对：DSH 的一步 = 一次模型调用。工具是在某一步的
+ *  assistant 消息之后才跑的，而那一步的消息通常是**空的**（只有 tool_calls）。
+ *  真正带文字、会被推到飞书的，是下一步的消息——按 step 配对永远配不上，
+ *  这就是"折叠面板里一个工具都没有"的原因。
+ */
 export function collectTools(records) {
-  const byStep = new Map()
   const bySeq = new Map()
   const index = new Map()
+  let pending = []
   for (const r of records) {
     const ev = r.event
     if (!ev?.data) continue
+    if (ev.type === 'turn/start') {
+      pending = [] // 上一轮被取消、没产出文字时，别把它的工具带给下一轮
+      continue
+    }
     if (ev.type === 'tool/call') {
-      const key = `${ev.data.turn}:${ev.data.step}`
       const t = {
         callId: ev.data.callId,
         name: ev.data.name,
-        args: String(ev.data.arguments || '').replace(/\s+/g, ' ').slice(0, 120),
+        args: describeToolCall(ev.data.name, ev.data.arguments),
         ok: null,
       }
-      if (!byStep.has(key)) byStep.set(key, [])
-      byStep.get(key).push(t)
+      pending.push(t)
       index.set(ev.data.callId, t)
     } else if (ev.type === 'tool/result') {
       const t = index.get(ev.data.callId)
       if (t) t.ok = !ev.data.error
     } else if (ev.type === 'assistant/message') {
-      const tools = byStep.get(`${ev.data.turn}:${ev.data.step}`)
-      if (tools?.length) bySeq.set(ev.seq, tools)
+      const blocks = ev.data.message?.content ?? []
+      const hasText = blocks.some(c => c.type === 'text' && String(c.text || '').trim())
+      if (hasText && pending.length) {
+        bySeq.set(ev.seq, pending)
+        pending = []
+      }
     }
   }
   return bySeq
