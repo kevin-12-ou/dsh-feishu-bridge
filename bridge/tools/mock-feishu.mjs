@@ -29,7 +29,12 @@ const server = createServer((req, res) => {
       return reply(res, { code: 0, bot: { open_id: 'ou_mock_bot' } })
     }
     if (url.pathname === '/im/v1/messages' && req.method === 'GET') {
-      return reply(res, { code: 0, data: { items: [], has_more: false } })
+      // MOCK_MESSAGES：让测试能"收到"一条真人消息（默认空）
+      let items = []
+      if (process.env.MOCK_MESSAGES) {
+        try { items = JSON.parse(process.env.MOCK_MESSAGES) } catch {}
+      }
+      return reply(res, { code: 0, data: { items, has_more: false } })
     }
     if (url.pathname === '/im/v1/messages' && req.method === 'POST') {
       let parsed = {}

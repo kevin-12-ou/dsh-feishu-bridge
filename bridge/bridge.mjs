@@ -108,7 +108,13 @@ function writeFeishuState(fb) {
   try { writeAtomic(FEISHU_STATE_PATH, JSON.stringify(fb, null, 2)) } catch {}
 }
 
-async function feishuToken() {
+// 飞书 tenant token 有效期 2 小时，桥要跑好几天——必须缓存+过期刷新，
+// 否则过了 2 小时所有发送都会 99991663，看起来就像"桥悄悄不回话了"。
+let cachedToken = { value: '', at: 0 }
+const TOKEN_TTL_MS = 90 * 60 * 1000
+
+async function feishuToken(force = false) {
+  if (!force && cachedToken.value && Date.now() - cachedToken.at < TOKEN_TTL_MS) return cachedToken.value
   const secret = process.env.FEISHU_APP_SECRET
   if (!secret) throw new Error('FEISHU_APP_SECRET 未注入（用 agent-secrets run --env FEISHU_APP_SECRET=feishu -- ...）')
   const res = await fetch(`${FEISHU_BASE}/auth/v3/tenant_access_token/internal`, {
@@ -118,7 +124,13 @@ async function feishuToken() {
   })
   const json = await res.json()
   if (json.code !== 0) throw new Error(`tenant_access_token ${json.code} ${json.msg}`)
-  return json.tenant_access_token
+  cachedToken = { value: json.tenant_access_token, at: Date.now() }
+  return cachedToken.value
+}
+
+/** 发送失败时清缓存，下一轮强制换新 token。 */
+function invalidateToken() {
+  cachedToken = { value: '', at: 0 }
 }
 
 async function sendText(token, chatId, text) {
@@ -323,13 +335,21 @@ function buildCard1(item, sessionId, title = '', part = '') {
   }
 }
 
+/** 飞书的"token 无效/过期"错误码，遇到就丢掉缓存，下一轮换新的。 */
+const TOKEN_ERROR_CODES = new Set([99991663, 99991668])
+function noteFeishuCode(code) {
+  if (TOKEN_ERROR_CODES.has(code)) invalidateToken()
+}
+
 async function postCard(token, chatId, card) {
   const res = await fetch(`${FEISHU_BASE}/im/v1/messages?receive_id_type=chat_id`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ receive_id: chatId, msg_type: 'interactive', content: JSON.stringify(card) }),
   })
-  return { status: res.status, json: await res.json() }
+  const json = await res.json()
+  noteFeishuCode(json.code)
+  return { status: res.status, json }
 }
 
 /** 先试 Card 2.0（要代码块），失败退回 v1。返回实际用的是哪版。 */
@@ -1158,7 +1178,7 @@ async function cardTest() {
       '- 列表项二',
     ].join('\n'),
   }
-  const kind = await sendCard(token, chatId, sample, 'session-6d421c38')
+  const kind = await sendCard(token, chatId, sample, 'session-demo')
   console.log(`sent as ${kind}`)
 }
 
@@ -1333,7 +1353,10 @@ if (process.argv.includes('--selfcheck')) {
   // 先把 DSH 的端口找到（DSH 每次启动现挑，写死必瞎）：找不到也不退出，
   // 下面的循环会每 5 秒重试，DSH 起来后自己接上。
   try { await ensureAuthority({ log }) } catch (err) { log(`dsh 暂不可达：${err.message}`) }
-  const token = await feishuToken()
+  // 别在启动时就因为拿不到 token 退掉：那样 supervisor 会不停重启（实测重启了 54 次），
+  // 而每次重启都会把失败计数清零，于是"连续失败 6 次就喊人"永远触发不了。
+  let token = ''
+  try { token = await feishuToken() } catch (err) { log(`飞书 token 暂时拿不到：${err.message}（循环里会重试）`) }
   const chatId = process.env.DSH_CHAT_ID || DEFAULT_CHAT
   const boot = readState()
   if (boot.pendingQuestion) {
@@ -1397,8 +1420,12 @@ if (process.argv.includes('--selfcheck')) {
   let failures = 0
   let unhealthy = false
   let lastAlertAt = 0
+  let alertCount = 0
   for (;;) {
     try {
+      // token 缓存 90 分钟自动刷新；这里拿一次既能兜住启动时没拿到的情况，
+      // 也能在发送因 token 失效报错后（invalidateToken）这里补回来。
+      token = await feishuToken()
       await pump(false)
       checkMuxPort()
       if (unhealthy) {
@@ -1412,15 +1439,18 @@ if (process.argv.includes('--selfcheck')) {
       // 前 6 次逐条记（决定要不要喊人），之后每分钟一条，别把日志刷成一片
       if (failures <= 6 || failures % 12 === 0) log(`error: ${err.message} (连续 ${failures} 次)`)
       const now = Date.now()
-      if (failures >= 6 && now - lastAlertAt > 10 * 60 * 1000) {
+      // 首次 30 秒就喊；之后每 30 分钟再提醒一次（不会一天刷 168 条）
+      if (failures >= 6 && now - lastAlertAt > 30 * 60 * 1000) {
         lastAlertAt = now
+        alertCount++
         unhealthy = true
         // 喊完记一行：不然「到底有没有提醒过用户」只能靠猜
         await sendNotice(
-          token, chatId, '⚠️ 桥不健康',
-          `连续 ${failures} 次失败（约 ${failures * 5} 秒）：\n\`${err.message}\`\n\n` +
-          '常见原因：DSH 桌面端关了 / 连错了实例（那台里没有这条会话）/ 飞书接口临时故障。',
-        ).then(() => log(`health alert sent (失败 ${failures} 次)`)).catch(e => log(`health alert failed: ${e.message}`))
+          token, chatId, `⚠️ 桥不健康${alertCount > 1 ? `（第 ${alertCount} 次提醒）` : ''}`,
+          `连续 ${failures} 次失败（约 ${Math.round((failures * 5) / 60)} 分钟）：\n\`${err.message}\`\n\n` +
+          '常见原因：DSH 桌面端关了 / 连错了实例（那台里没有这条会话）/ 飞书接口临时故障。\n' +
+          '恢复后我会再发一条「桥恢复正常」。',
+        ).then(() => log(`health alert sent (失败 ${failures} 次，第 ${alertCount} 次提醒)`)).catch(e => log(`health alert failed: ${e.message}`))
       }
     }
     await new Promise(r => setTimeout(r, 5000))

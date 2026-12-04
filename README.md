@@ -117,6 +117,31 @@ D:\work\demo\status.cmd      # 或者 node bridge/status.mjs
 协议细节在 [docs/PROTOCOL.md](docs/PROTOCOL.md)——那部分是对着接口一条条试出来的，
 包括 WebSocket 上的 `user-questions/request` 瀑布流怎么回话。
 
+**跑久了不会自己哑掉**（这几条都是被事故打出来的）：
+
+| 情况 | 桥怎么办 |
+|---|---|
+| 飞书 token 两小时过期 | 缓存带 90 分钟 TTL 自动续；遇到 `99991663` 立刻作废重取 |
+| DSH 换端口 | 自动重新发现（`netstat` + 逐个探活 + 校验里面有没有目标会话） |
+| 连续失败 30 秒 | 群里发「⚠️ 桥不健康」，之后每 30 分钟提醒一次（第 N 次提醒），恢复再报一条 |
+| 桥自己挂了 | DSH 掉线期间飞书消息**不丢**，卡在入站水位上，DSH 回来补投 |
+| 启动时拿不到 token | 不退出（退出会被 supervisor 反复重启，反而让失败计数归零、告警永不触发） |
+
+## 自测
+
+```powershell
+$node = "C:\Users\<你>\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+cd dsh-feishu-bridge\bridge
+
+& $node bridge.mjs --selfcheck           # 47 条纯逻辑断言，1 秒，不联网
+& $node tools/test-round.mjs             # 工具面板文字 + "掉线期间消息不丢"（约 40 秒）
+& $node tools/health-selftest.mjs        # 假飞书验证"不健康/恢复"告警（约 70 秒）
+& $node tools/find-dsh-port.mjs          # 手动看：现在该连哪个端口、每个候选是什么
+```
+
+`tools/` 里还有两件工具：`mock-feishu.mjs`（假飞书，记录桥发出的每条消息）、
+`reframe.mjs`（会话日志被重新压缩坏掉时，把 zstd 帧结构修回去）。
+
 ## 安装
 
 ```powershell
