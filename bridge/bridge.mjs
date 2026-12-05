@@ -967,6 +967,7 @@ async function attachTurnUsage(sid, head, records, fresh) {
     if (sum.inputTokens || sum.outputTokens || sum.cacheReadTokens || sum.cacheWriteTokens) {
       it.usage = sum
       it.usageLabel = '本回合'
+      log(`turn usage attached: turn=${it.turn} seq=${it.seq} ${fmtUsage(sum)}`)
     }
   }
 }
