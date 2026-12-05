@@ -1,0 +1,18 @@
+{
+  "target": "dsh-port.mjs",
+  "tests": ["tests/dsh-port.test.mjs"],
+  "mutants": [
+    { "name": "P01 不限定 loopback（公网监听也当 DSH）", "find": "if (!localHost.startsWith('127.')) continue", "replace": "if (false) continue" },
+    { "name": "P02 不排除非全零对端（IPv6 重复行当候选）", "find": "if (foreignHost !== '0.0.0.0') continue", "replace": "if (false) continue" },
+    { "name": "P03 监听/连接判定写反", "find": "if (state !== 'LISTENING') {", "replace": "if (state === 'LISTENING') {" },
+    { "name": "P04 对端记录成端口号而不是 PID", "find": "arr.push(owner)", "replace": "arr.push(Number(foreignPort))" },
+    { "name": "P05 tasklist 的 pid/名字位置写反", "find": "names.set(Number(m[2]), m[1])", "replace": "names.set(Number(m[1]), m[2])" },
+    { "name": "P06 认不出桌面端进程", "find": "const DESKTOP_EXE = /^DeepSeekRuntime/i", "replace": "const DESKTOP_EXE = /^__never_matches__/i" },
+    { "name": "P07 桌面端不再优先（selectAuthority）", "find": "|| (Number(b.desktop) - Number(a.desktop))", "replace": "|| (Number(a.desktop) - Number(b.desktop))" },
+    { "name": "P08 端口排序方向写反（rankCandidates）", "find": "(b.desktopPeers - a.desktopPeers) || (a.port - b.port)", "replace": "(b.desktopPeers - a.desktopPeers) || (b.port - a.port)" },
+    { "name": "P09 忽略 requireSession（宁可连错实例）", "find": "if (requireSession && sessionId) {", "replace": "if (false) {" },
+    { "name": "P10 过滤后为空不报错，返回 undefined", "find": "if (!pool.length) return null", "replace": "if (false) return null" },
+    { "name": "P11 含目标会话的实例不再优先", "find": "(Number(b.hasSession) - Number(a.hasSession))", "replace": "(Number(a.hasSession) - Number(b.hasSession))" },
+    { "name": "P12 上次用过的端口不再优先", "find": "(Number(b.port === knownPort) - Number(a.port === knownPort))", "replace": "(Number(a.port === knownPort) - Number(b.port === knownPort))" }
+  ]
+}

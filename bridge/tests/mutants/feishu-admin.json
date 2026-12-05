@@ -1,0 +1,8 @@
+{
+  "target": "feishu-admin.mjs",
+  "tests": ["tests/cli-adversarial.test.mjs"],
+  "mutants": [
+    { "name": "A01 不做子命令校验（先要密钥再说）", "find": "if (cmd !== 'list' && cmd !== 'create') {", "replace": "if (false) {" },
+    { "name": "A02 用法分支退出码改成 0（看起来“成功”）", "find": "process.exit(2)", "replace": "process.exit(0)" }
+  ]
+}

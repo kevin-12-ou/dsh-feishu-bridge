@@ -1,0 +1,10 @@
+{
+  "target": "bridge.mjs",
+  "tests": ["tests/cli-adversarial.test.mjs"],
+  "timeoutMs": 120000,
+  "mutants": [
+    { "name": "B01 截断边界 >= 变成多截一个字", "find": "return item.text.length > CARD_MAX_CHARS", "replace": "return item.text.length >= CARD_MAX_CHARS" },
+    { "name": "B02 超长正文不真的截断（只加提示）", "find": "`${item.text.slice(0, CARD_MAX_CHARS)}\\n\\n…（已截断，完整内容在 GUI 里看）`", "replace": "`${item.text}\\n\\n…（已截断，完整内容在 GUI 里看）`" },
+    { "name": "B03 不分段时也标出分段序号", "find": "function buildCard2(item, sessionId, title = '', part = '')", "replace": "function buildCard2(item, sessionId, title = '', part = '1/1')" }
+  ]
+}

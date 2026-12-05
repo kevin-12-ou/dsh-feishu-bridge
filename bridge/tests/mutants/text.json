@@ -1,0 +1,13 @@
+{
+  "target": "text.mjs",
+  "tests": ["tests/text.test.mjs"],
+  "timeoutMs": 60000,
+  "mutants": [
+    { "name": "T01 非正上限时返回空列表（内容全丢）", "find": "if (!isUsableLimit(limit)) return [s]", "replace": "if (!isUsableLimit(limit)) return []" },
+    { "name": "T02 不再退回按单换行切分", "find": "if (cut < n * 0.5) cut = rest.lastIndexOf('\\n', n)", "replace": "if (cut < n * 0.5) cut = rest.lastIndexOf('\\n\\n', n)" },
+    { "name": "T03 硬切点越过上限（块超长）", "find": "if (cut < n * 0.5) cut = n", "replace": "if (cut < n * 0.5) cut = n * 2" },
+    { "name": "T04 绕过 safeCut（会劈开代理对）", "find": "cut = safeCut(rest, cut, n)", "replace": "cut = cut" },
+    { "name": "T05 不再回退半个代理对", "find": "if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1", "replace": "if (prev >= 0xd800 && prev <= 0xdbff) cut -= 0" },
+    { "name": "T06 切点归零时不做兜底（死循环）", "find": "if (cut <= 0) cut = limit", "replace": "if (false) cut = limit" }
+  ]
+}

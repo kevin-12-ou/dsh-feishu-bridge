@@ -1,0 +1,8 @@
+{
+  "target": "dsh-events.mjs",
+  "tests": ["tests/dsh-events.live.test.mjs"],
+  "timeoutMs": 120000,
+  "mutants": [
+    { "name": "E01 ready 帧不再翻转 ready 标志", "find": "      ready = true", "replace": "      ready = false" }
+  ]
+}

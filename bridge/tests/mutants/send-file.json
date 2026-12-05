@@ -1,0 +1,8 @@
+{
+  "target": "tools/send-file.mjs",
+  "tests": ["tests/cli-adversarial.test.mjs"],
+  "mutants": [
+    { "name": "S01 不校验文件是否存在（缺文件也去联网）", "find": "if (!existsSync(filePath)) {", "replace": "if (false) {" },
+    { "name": "S02 缺文件的报错不点名路径", "find": "console.error(`文件不存在: ${filePath}`)", "replace": "console.error(`坏了`)" }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "target": "cursor.mjs",
+  "tests": ["tests/cursor.test.mjs", "tests/adversarial.test.mjs"],
+  "mutants": [
+    { "name": "M01 冷投影守卫放宽 h<=0 → h<0", "find": "if (!Number.isFinite(h) || h <= 0) {", "replace": "if (!Number.isFinite(h) || h < 0) {" },
+    { "name": "M02 冷投影时不携带游标（原事故写法）", "find": "const carry = stateSessionId === sessionId && Number.isFinite(l) && l > 0 ? l : 0", "replace": "const carry = 0" },
+    { "name": "M03 冷投影守卫漏掉 NaN 判断", "find": "if (!Number.isFinite(h) || h <= 0) {", "replace": "if (h <= 0) {" },
+    { "name": "M04 不再识别会话切换", "find": "if (stateSessionId !== sessionId) {", "replace": "if (false) {" },
+    { "name": "M05 游标 0 被当成合法值", "find": "if (!Number.isFinite(l) || l <= 0) {", "replace": "if (!Number.isFinite(l) || l < 0) {" },
+    { "name": "M06 游标超前的边界差一（l>h → l>h+1）", "find": "if (l > h) {", "replace": "if (l > h + 1) {" },
+    { "name": "M07 去掉 idle 分支（等号也走推送）", "find": "if (l === h) return { action: 'idle', nextSeq: h, sessionId }", "replace": "if (false) return { action: 'idle', nextSeq: h, sessionId }" },
+    { "name": "M08 积压边界 > 改成 >=", "find": "if (h - l > maxBacklog) {", "replace": "if (h - l >= maxBacklog) {" },
+    { "name": "M09 积压裁剪不跳过（锚到 head 而不是 head-maxReplay）", "find": "nextSeq: h - maxReplay,", "replace": "nextSeq: h," },
+    { "name": "M10 推送区间退化成空（from=to=head）", "find": "return { action: 'push', from: l, to: h, sessionId }", "replace": "return { action: 'push', from: h, to: h, sessionId }" },
+    { "name": "M11 冷投影日志关掉去重（每拍都刷）", "find": "if (plan.action === 'wait') return !prev || prev.action !== 'wait'", "replace": "if (plan.action === 'wait') return true" },
+    { "name": "M12 锚定日志关掉去重（每拍都刷）", "find": "return !prev || prev.action !== 'anchor' || prev.reason !== plan.reason", "replace": "return true" }
+  ]
+}

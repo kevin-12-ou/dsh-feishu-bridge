@@ -1,0 +1,19 @@
+{
+  "target": "usage.mjs",
+  "tests": ["tests/usage.test.mjs"],
+  "mutants": [
+    { "name": "U01 两个输入字段相加（重复计）", "find": "const freshInput = num(usage.inputTokens) || num(usage.uncachedInputTokens)", "replace": "const freshInput = num(usage.inputTokens) + num(usage.uncachedInputTokens)" },
+    { "name": "U02 把缓存重读算进新增（回到旧 bug）", "find": "const fresh = freshInput + num(usage.outputTokens) + num(usage.cacheWriteTokens)", "replace": "const fresh = freshInput + num(usage.outputTokens) + num(usage.cacheWriteTokens) + num(usage.cacheReadTokens)" },
+    { "name": "U03 全缓存命中时干脆不显示", "find": "if (!fresh) return `${human(cache)} tok（全缓存）`", "replace": "if (!fresh) return ''" },
+    { "name": "U04 不标注缓存", "find": "return `${human(fresh)} tok（缓存 ${human(cache)}）`", "replace": "return `${human(fresh)} tok`" },
+    { "name": "U05 百万级阈值写错（仍用 k）", "find": "if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`", "replace": "if (n >= 1e9) return `${(n / 1e6).toFixed(2)}M`" },
+    { "name": "U06 k 的边界差一（> 而非 >=）", "find": "if (n >= 1000) return `${(n / 1000).toFixed(1)}k`", "replace": "if (n > 1000) return `${(n / 1000).toFixed(1)}k`" },
+    { "name": "U07 空 usage 也输出「0 tok」", "find": "if (!fresh && !cache) {", "replace": "if (false) {" },
+    { "name": "N01 求和时不过滤空条目（会抛）", "find": "    if (!u) continue", "replace": "    if (false) continue" },
+    { "name": "N02 求和把输入记到输出上", "find": "    out.outputTokens += num(u.outputTokens)", "replace": "    out.outputTokens += num(u.inputTokens)" },
+    { "name": "N03 求和不累计总量", "find": "    out.totalTokens += num(u.totalTokens)", "replace": "    out.totalTokens += 0" },
+    { "name": "X01 回合没结束也标合计", "find": "    if (!isOver(it.turn)) continue", "replace": "    if (false) continue" },
+    { "name": "X02 同回合每张卡片都标合计", "find": "    if (lastSeqOfTurn.get(it.turn) !== it.seq) continue", "replace": "    if (false) continue" },
+    { "name": "X03 只认 turn/end，不认「新回合已开始」", "find": "const isOver = (t) => ended.has(t) || (latestTurn >= 0 && t < latestTurn)", "replace": "const isOver = (t) => ended.has(t)" }
+  ]
+}

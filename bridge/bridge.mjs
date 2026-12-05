@@ -22,6 +22,13 @@ import { listSessions, pageSession, promptSession, createSession, cancelSession,
 import { openEventStream, resolveWaterfall, rejectWaterfall } from './dsh-events.mjs'
 import { parseNetstat, rankCandidates, selectAuthority } from './dsh-port.mjs'
 import { extractText, shouldInject } from './inbound.mjs'
+// 出站游标的判定逻辑单独一个纯模块：能单测、能做变异测试，也避免再出
+// 「投影冷了就静默吞掉一段回复」这种事（2026-12-04 事故，见 cursor.mjs 头注释）。
+import { planCursor, shouldAnnounce, isSaneSeq, clampBacklog } from './cursor.mjs'
+// 长回复切块（纯函数，见 text.mjs 头注释：切错会表现为「内容少一截」）
+import { splitText } from './text.mjs'
+// 卡片脚注的 token 用量（纯函数，见 usage.mjs 头注释：不能把缓存重读算成消耗）
+import { formatUsage as fmtUsage, sumUsage, turnUsageTargets } from './usage.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 这几个 env 覆盖只是为了让测试能打到本地 mock（不碰真飞书、不碰生产 state）
@@ -228,21 +235,7 @@ async function sendRaw(token, chatId, msgType, content) {
   return json.data
 }
 
-/** 长回复按段落切块，不硬截断（#28）。 */
-function splitText(text, limit) {
-  if (text.length <= limit) return [text]
-  const chunks = []
-  let rest = text
-  while (rest.length > limit) {
-    let cut = rest.lastIndexOf('\n\n', limit)
-    if (cut < limit * 0.5) cut = rest.lastIndexOf('\n', limit)
-    if (cut < limit * 0.5) cut = limit
-    chunks.push(rest.slice(0, cut).trimEnd())
-    rest = rest.slice(cut).trimStart()
-  }
-  if (rest) chunks.push(rest)
-  return chunks
-}
+/** 长回复按段落切块，不硬截断（#28）。实现搬到 text.mjs：可单测、可变异。 */
 
 function hhmm(ms) {
   const d = new Date(ms)
@@ -265,19 +258,16 @@ function fmtElapsed(ms) {
   return `${m}m${String(s % 60).padStart(2, '0')}s`
 }
 
-function fmtUsage(usage) {
-  if (!usage) return ''
-  const total = typeof usage.totalTokens === 'number' && usage.totalTokens > 0
-    ? usage.totalTokens
-    : (usage.inputTokens || usage.uncachedInputTokens || 0) + (usage.cacheReadTokens || 0) +
-      (usage.cacheWriteTokens || 0) + (usage.outputTokens || 0)
-  if (!total) return ''
-  return total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`
-}
+// 用量格式化搬到 usage.mjs（纯函数）：旧实现显示含缓存重读的 totalTokens，
+// 一条 20 字的回复会标成「330.8k tok」，见 usage.mjs 头注释。
 
 function buildCard2(item, sessionId, title = '', part = '') {
   const who = item.role === 'user' ? '你' : '我'
-  const timing = [fmtElapsed(item.elapsedMs), fmtUsage(item.usage)].filter(Boolean).join(' · ')
+  const usageText = fmtUsage(item.usage)
+  const timing = [
+    fmtElapsed(item.elapsedMs),
+    usageText && item.usageLabel ? `${item.usageLabel} ${usageText}` : usageText,
+  ].filter(Boolean).join(' · ')
   const foot = `DSH 镜像 · ${title || sessionId.slice(-12)}${part ? ` · ${part}` : ''}${timing ? ` · ⏱ ${timing}` : ''}`
   const elements = [{ tag: 'markdown', content: cardText(item) }]
 
@@ -320,7 +310,11 @@ function buildCard2(item, sessionId, title = '', part = '') {
 /** Card v1 兜底：老 schema，lark_md 不渲染 ``` 代码块，但一定能发出去。 */
 function buildCard1(item, sessionId, title = '', part = '') {
   const who = item.role === 'user' ? '你' : '我'
-  const timing = [fmtElapsed(item.elapsedMs), fmtUsage(item.usage)].filter(Boolean).join(' · ')
+  const usageText = fmtUsage(item.usage)
+  const timing = [
+    fmtElapsed(item.elapsedMs),
+    usageText && item.usageLabel ? `${item.usageLabel} ${usageText}` : usageText,
+  ].filter(Boolean).join(' · ')
   const foot = `DSH 镜像 · ${title || sessionId.slice(-12)}${part ? ` · ${part}` : ''}${timing ? ` · ⏱ ${timing}` : ''}`
   return {
     config: { wide_screen_mode: true },
@@ -378,7 +372,8 @@ async function listMessages(token, chatId, pageSize = 20) {
  * 切换后推一张卡片，带上那条会话最近 5 轮（你说的话 + 我的回复）。
  * ------------------------------------------------------------------ */
 
-const LIST_RE = /^(列出|给我|显示|看看|有哪些).{0,12}(对话框|聊天框|会话|对话|窗口)/
+// 「切换聊天记录」「换会话」这种说法也得认——用户不会照着正则说话
+const LIST_RE = /^(列出|给我|显示|看看|有哪些|切换|更换|换|列一下).{0,12}(对话框|聊天框|会话|对话|窗口|聊天记录|历史记录)|^(切换|换)(聊天记录|会话)$/
 const NEW_RE = /^(new\s*chat|新会话|新开一个|新建会话)$/i
 const CANCEL_RE = /^(取消|cancel|停下|停止|别做了|stop)$/i
 const MODEL_LIST_RE = /^(模型|看模型|模型列表|列模型|有哪些模型)$/
@@ -639,7 +634,8 @@ async function handleCommand(text, token, chatId, state) {
     return true
   }
 
-  const pick = /^(\d{1,2})$/.exec(trimmed)
+  // 「3」「切换 3」「换到 3」都算选第 3 条
+  const pick = /^(?:切换|换到|切到)?\s*(\d{1,2})$/.exec(trimmed)
   if (pick && state.awaitingPick && Array.isArray(state.choices) && state.choices.length) {
     const idx = Number(pick[1]) - 1
     const target = state.choices[idx]
@@ -831,8 +827,7 @@ async function answerPendingQuestion(text) {
 
 /** 飞书图片落到本地，返回路径。图片不能直接进 prompt（要 fileUploads 凭证），
  *  所以用「落盘 + 告诉模型路径」的方式，模型自己 read_image。 */
-async function downloadImage(token, messageId, imageKey) {
-  const res = await fetch(
+async function downloadImage(token, messageId, imageKey) {  const res = await fetch(
     `${FEISHU_BASE}/im/v1/messages/${messageId}/resources/${imageKey}?type=image`,
     { headers: { authorization: `Bearer ${token}` } },
   )
@@ -845,6 +840,26 @@ async function downloadImage(token, messageId, imageKey) {
   const file = join(dir, `feishu-${Date.now()}.${ext}`)
   writeFileSync(file, buf)
   log(`image saved ${file} (${buf.length} bytes)`)
+  return file
+}
+
+/**
+ * 飞书文件消息 → 下载到 media/ → 返回本地绝对路径。
+ * 走的是 /im/v1/messages/{id}/resources/{key}?type=file。
+ */
+async function downloadFile(token, messageId, fileKey, fileName) {
+  const res = await fetch(
+    `${FEISHU_BASE}/im/v1/messages/${messageId}/resources/${fileKey}?type=file`,
+    { headers: { authorization: `Bearer ${token}` } },
+  )
+  if (res.status !== 200) throw new Error(`download file ${res.status}`)
+  const buf = Buffer.from(await res.arrayBuffer())
+  const dir = join(HERE, 'media')
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  const safe = String(fileName || 'file.bin').replace(/[\\/:*?"<>|]/g, '_')
+  const file = join(dir, `${Date.now()}_${safe}`)
+  writeFileSync(file, buf)
+  log(`file saved ${file} (${buf.length} bytes)`)
   return file
 }
 
@@ -903,32 +918,104 @@ let lastPushedSeq = 0
 const MAX_REPLAY = 5 // 状态损坏/回退时，最多补最近 5 条，绝不刷屏
 const MAX_BACKLOG = 50 // 落后超过这么多就直接跳到头部
 
-function isSaneSeq(lastSeq, head) {
-  return Number.isFinite(lastSeq) && lastSeq > 0 && lastSeq <= head
+// 上一拍的判定结果，只用来决定「这条日志要不要打」（冷投影每 5 秒一次，不能刷屏）
+let lastCursorPlan = null
+
+/** 这批事件里已经跑完的回合（能看到它的 turn/end）。 */
+function endedTurnSet(records) {
+  const set = new Set()
+  for (const r of records) {
+    const ev = r.event
+    if (ev?.type === 'turn/end' && ev.data?.turn !== undefined) set.add(ev.data.turn)
+  }
+  return set
 }
-function clampBacklog(head) {
-  return head - MAX_REPLAY
+
+/**
+ * 把「整回合合计用量」挂到该回合最后一张卡片上；其余卡片不挂用量。
+ * 只在回合已结束时挂——回合还没跑完就标「合计」是在说假话。
+ */
+async function attachTurnUsage(sid, head, records, fresh) {
+  if (!fresh.length) return
+  const ended = endedTurnSet(records)
+  // 「已有更新回合开始」同样说明上一回合结束了：turn/end 可能比最后一张卡片晚一拍
+  // 才落库，只看 ended 会让合计永远标不上。
+  const latestTurn = records.reduce((m, r) => {
+    const t = r.event?.type === 'turn/start' ? r.event.data?.turn : undefined
+    return t !== undefined && t > m ? t : m
+  }, -1)
+  if (!ended.size && latestTurn < 0) return
+
+  const targetSeqs = new Set(turnUsageTargets(fresh, ended, latestTurn))
+  if (!targetSeqs.size) return
+  const targets = fresh.filter(it => targetSeqs.has(it.seq))
+
+  // 长回合会超出 pageSession 的 50 条窗口：看不到 turn/start 就重取一段再算，
+  // 否则合计会少算前面那几步。
+  const needWide = targets.some(it =>
+    !records.some(r => r.event?.type === 'turn/start' && r.event.data?.turn === it.turn))
+  const wide = needWide ? await pageSession(sid, head, 400) : null
+
+  for (const it of targets) {
+    const src = wide ?? records
+    const usages = src
+      .filter(r => r.event?.type === 'assistant/message'
+        && r.event.data?.turn === it.turn
+        && r.event.data?.usage)
+      .map(r => r.event.data.usage)
+    const sum = sumUsage(usages)
+    if (sum.inputTokens || sum.outputTokens || sum.cacheReadTokens || sum.cacheWriteTokens) {
+      it.usage = sum
+      it.usageLabel = '本回合'
+    }
+  }
 }
 
 async function pumpOutbound(session, token, chatId, state) {
   const sid = session.sessionId
   const head = headSeq(session)
 
-  const sane = isSaneSeq(state.lastSeq, head)
-  if (state.sessionId !== sid || !sane) {
-    // 新会话 / 状态坏了 / lastSeq 跑到 head 前面（状态被旧快照覆盖过）：
-    // 一律从现在开始跟。不这么做，状态一坏就会把整段历史当新消息刷一遍。
-    if (state.sessionId === sid) log(`state reset: lastSeq=${state.lastSeq} head=${head} (不会补历史)`)
-    state.sessionId = sid
-    state.lastSeq = head
-    writeState(state)
-    log(`watching ${sid} from seq ${head}`)
+  // 游标怎么动由纯函数决定（cursor.mjs）。这里只负责执行 + 记日志。
+  const plan = planCursor({
+    sessionId: sid,
+    stateSessionId: state.sessionId,
+    lastSeq: state.lastSeq,
+    head,
+    maxBacklog: MAX_BACKLOG,
+    maxReplay: MAX_REPLAY,
+  })
+
+  if (shouldAnnounce(plan, lastCursorPlan)) {
+    if (plan.action === 'wait') {
+      log(`投影未就绪（head=${head}），游标保持 ${plan.nextSeq} —— 不动，动了会吞掉这段回复`)
+    } else if (plan.reason === 'session-changed') {
+      log(`watching ${sid} from seq ${plan.nextSeq}`)
+    } else if (plan.reason === 'cursor-ahead') {
+      log(`游标跑到 head 前面：lastSeq=${state.lastSeq} head=${head}，锚回 ${plan.nextSeq}（不补历史）`)
+    } else if (plan.reason === 'cursor-invalid') {
+      log(`游标不可用：lastSeq=${state.lastSeq}，锚到 ${plan.nextSeq}（不补历史）`)
+    } else if (plan.reason === 'backlog') {
+      log(`backlog ${head - state.lastSeq} too large, skipping to head-${MAX_REPLAY}`)
+    }
   }
-  if (head <= state.lastSeq) return 0
-  if (head - state.lastSeq > MAX_BACKLOG) {
-    log(`backlog ${head - state.lastSeq} too large, skipping to head-${MAX_REPLAY}`)
-    state.lastSeq = clampBacklog(head)
+  lastCursorPlan = plan
+
+  if (plan.action === 'wait') {
+    // 纯冷投影不碰状态；只有「换了会话」或「携带的游标被纠正」才落盘。
+    if (state.sessionId !== sid || state.lastSeq !== plan.nextSeq) {
+      state.sessionId = sid
+      state.lastSeq = plan.nextSeq
+      writeState(state)
+    }
+    return 0
+  }
+  if (plan.action === 'idle') return 0
+  if (plan.action === 'anchor') {
+    state.sessionId = sid
+    state.lastSeq = plan.nextSeq
     writeState(state)
+    if (plan.nextSeq >= head) return 0
+    // backlog 裁剪之后还有最后几条要补，继续往下走
   }
 
   const records = await pageSession(sid, head, 50)
@@ -948,11 +1035,14 @@ async function pumpOutbound(session, token, chatId, state) {
       const turn = ev?.data?.turn
       const startedAt = turn !== undefined ? turnStart.get(turn) : undefined
       if (startedAt && item.time) extra.elapsedMs = Math.max(0, item.time - startedAt)
-      if (ev?.data?.usage) extra.usage = ev.data.usage
+      if (turn !== undefined) extra.turn = turn
       return { ...item, ...extra }
     })
     .filter(item => item.seq > Math.max(state.lastSeq, lastPushedSeq))
     .sort((a, b) => a.seq - b.seq)
+  // 用量按「回合合计」挂，且只挂在回合最后一张卡片上——每张都标几百 tok
+  // 会让人以为每条回复都在烧（2026-12-05 反馈）。
+  await attachTurnUsage(sid, head, records, fresh)
   if (fresh.length === 0) {
     state.lastSeq = head
     writeState(state)
@@ -1053,6 +1143,18 @@ async function pumpInbound(token, chatId, state) {
         }
       } catch (err) {
         log(`image download failed: ${err.message}`)
+      }
+    }
+    if (!text && msg.msg_type === 'file') {
+      // 文件：落盘 + 把路径当正文注入，模型自己去读（docx/xlsx/pdf 都能处理）
+      try {
+        const c = JSON.parse(msg.body?.content || '{}')
+        if (c.file_key) {
+          const f = await downloadFile(token, msg.message_id, c.file_key, c.file_name)
+          text = `[飞书发来文件「${c.file_name || '未命名'}」，已保存到 ${f}。请先读取这个文件的内容再回答；若需要产出文件，写到 F:\\code harness\\dsh-bridge\\media 下并说明路径。]`
+        }
+      } catch (err) {
+        log(`file download failed: ${err.message}`)
       }
     }
     if (!text) { log(`inbound skip msg=${msg.message_id} type=${msg.msg_type} (非文本)`); continue }
@@ -1178,7 +1280,7 @@ async function cardTest() {
       '- 列表项二',
     ].join('\n'),
   }
-  const kind = await sendCard(token, chatId, sample, 'session-demo')
+  const kind = await sendCard(token, chatId, sample, 'session-6d421c38')
   console.log(`sent as ${kind}`)
 }
 
@@ -1248,7 +1350,13 @@ function selfcheck() {
     usage: { inputTokens: 1200, outputTokens: 800, totalTokens: 12000, cacheReadTokens: 10000 },
   }, 'session-abcdef123456', '标题'))
   eq('用时在脚注里', timed.includes('41s'), true)
-  eq('用量在脚注里', timed.includes('12.0k tok'), true)
+  eq('用量显示新增（1200+800），不把缓存重读算成消耗', timed.includes('2.0k tok'), true)
+  eq('用量不再出现含缓存的总量 12.0k', timed.includes('12.0k tok'), false)
+  const turnCard = JSON.stringify(buildCard2({
+    role: 'assistant', text: 'x', time: Date.now(),
+    usage: { inputTokens: 2000, outputTokens: 1000 }, usageLabel: '本回合',
+  }, 'session-abcdef123456', '标题'))
+  eq('回合合计标成「本回合」', turnCard.includes('本回合 3.0k tok'), true)
   eq('没有数据就不硬编', JSON.stringify(buildCard2({ role: 'assistant', text: 'x', time: Date.now() }, 'session-abcdef123456', 'T')).includes('⏱'), false)
 
   // 10. #2 工具调用 / 思考过程必须进折叠面板，不能平铺刷屏
@@ -1262,6 +1370,18 @@ function selfcheck() {
   eq('工具数量对', withTools.includes('2 次工具调用'), true)
   eq('失败数对', withTools.includes('1 失败'), true)
   eq('思考也在面板里', withTools.includes('思考过程'), true)
+
+  // 11. 正文超长时的截断边界：飞书卡片放不下 2800 字以上，硬塞会被平台截成乱码
+  const exactItem = { role: 'assistant', text: 'x'.repeat(CARD_MAX_CHARS), time: Date.now() }
+  eq('正文正好等于上限不截断', cardText(exactItem).includes('已截断'), false)
+  const overItem = { role: 'assistant', text: 'x'.repeat(CARD_MAX_CHARS + 1), time: Date.now() }
+  eq('正文超限时截断并提示', cardText(overItem).includes('已截断'), true)
+  eq('截断后的正文正好等于上限', cardText(overItem).split('\n\n…')[0].length === CARD_MAX_CHARS, true)
+  // 长消息切成多张卡片时，脚注要写明「第几段/共几段」，否则读者不知道还有后续
+  const paged = JSON.stringify(buildCard2({ role: 'assistant', text: 'x', time: Date.now() }, 'session-abcdef123456', '标题', '2/3'))
+  eq('分段序号在脚注里', paged.includes('2/3'), true)
+  const unpaged = JSON.stringify(buildCard2({ role: 'assistant', text: 'x', time: Date.now() }, 'session-abcdef123456', '标题'))
+  eq('不分段时不出现分段序号', /\d+\/\d+/.test(unpaged.replace(/session-abcdef123456/g, '')), false)
 
   // 12. 端口自动发现（#55）：DSH 端口每次启动现挑，写死一个必瞎
   const fakeNetstat = [

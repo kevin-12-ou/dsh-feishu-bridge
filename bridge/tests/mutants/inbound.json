@@ -1,0 +1,14 @@
+{
+  "target": "inbound.mjs",
+  "tests": ["tests/inbound.test.mjs"],
+  "mutants": [
+    { "name": "I01 不校验发送者类型（机器人消息也会注入）", "find": "if (msg?.sender?.sender_type !== 'user') return false", "replace": "if (false) return false" },
+    { "name": "I02 不校验撤回状态", "find": "if (msg.deleted) return false", "replace": "if (false) return false" },
+    { "name": "I03 只认 key=@_all，漏掉 id=all", "find": "mentions.some(m => m.key === '@_all' || m.id === 'all')", "replace": "mentions.some(m => m.key === '@_all')" },
+    { "name": "I04 只去掉第一个 @ 占位符", "find": "text.replace(/@_user_\\d+/g, '')", "replace": "text.replace(/@_user_\\d+/, '')" },
+    { "name": "I05 不去掉 @_all", "find": "text = text.replace(/@_user_\\d+/g, '').replace(/@_all/g, '').trim()", "replace": "text = text.replace(/@_user_\\d+/g, '').trim()" },
+    { "name": "I06 空正文返回空串而不是 null", "find": "return text || null", "replace": "return text" },
+    { "name": "I07 不校验消息类型（图片也当文本解析）", "find": "if (msg?.msg_type !== 'text') return null", "replace": "if (false) return null" },
+    { "name": "I08 不做 trim", "find": "text = text.replace(/@_user_\\d+/g, '').replace(/@_all/g, '').trim()", "replace": "text = text.replace(/@_user_\\d+/g, '').replace(/@_all/g, '')" }
+  ]
+}

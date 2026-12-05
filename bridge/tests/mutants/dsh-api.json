@@ -1,0 +1,21 @@
+{
+  "target": "dsh-api.mjs",
+  "tests": ["tests/dsh-api.test.mjs"],
+  "mutants": [
+    { "name": "D01 不校验消息来源 kind（系统消息也推送）", "find": "if (kind !== undefined && kind !== 'user') return null", "replace": "if (false) return null" },
+    { "name": "D02 不过滤桥自己注入的消息（回声）", "find": "if (isSelfInjected(ev.data?.source)) return null", "replace": "if (false) return null" },
+    { "name": "D03 不过滤运行时注入的上下文", "find": "if (!text || isInjected(text)) return null", "replace": "if (!text) return null" },
+    { "name": "D04 有图无字的助手消息被丢掉", "find": "if (!text && images.length === 0) return null", "replace": "if (!text) return null" },
+    { "name": "D05 没有 attachment 的 image 块也算图片", "find": "blocks.filter(c => c.type === 'image' && c.attachment)", "replace": "blocks.filter(c => c.type === 'image')" },
+    { "name": "D06 用户消息多段文本不换行拼接", "find": "(ev.data?.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('\\n').trim()", "replace": "(ev.data?.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('').trim()" },
+    { "name": "D07 工具路径只留最后一段", "find": "return parts.slice(-2).join('/')", "replace": "return parts.slice(-1).join('/')" },
+    { "name": "D08 命令摘要不去掉变量赋值前缀", "find": "const stripped = stripAssign(line.replace(/\\s+/g, ' ').trim())", "replace": "const stripped = line.replace(/\\s+/g, ' ').trim()" },
+    { "name": "D09 文件路径不做缩写", "find": "if (path) return shortPath(path)", "replace": "if (path) return str(path)" },
+    { "name": "D10 正则类参数不加斜杠包裹", "find": "if (args.pattern) return `/${firstLine(args.pattern).slice(0, 40)}/`", "replace": "if (args.pattern) return firstLine(args.pattern).slice(0, 40)" },
+    { "name": "D11 url 只留 host", "find": "return u.host + u.pathname.slice(0, 40)", "replace": "return u.host" },
+    { "name": "D12 空文本的助手消息也消费攒下的工具", "find": "if (hasText && pending.length) {", "replace": "if (pending.length) {" },
+    { "name": "D13 turn/start 不再清空上一轮工具", "find": "      pending = [] // 上一轮被取消、没产出文字时，别把它的工具带给下一轮", "replace": "      pending = pending // 上一轮被取消、没产出文字时，别把它的工具带给下一轮" },
+    { "name": "D14 工具结果永远标记成功", "find": "if (t) t.ok = !ev.data.error", "replace": "if (t) t.ok = true" },
+    { "name": "D15 工具索引按名字而不是 callId 登记", "find": "index.set(ev.data.callId, t)", "replace": "index.set(ev.data.name, t)" }
+  ]
+}

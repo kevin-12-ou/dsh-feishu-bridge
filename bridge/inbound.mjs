@@ -3,14 +3,15 @@
 /**
  * 这条群消息该不该写回 GUI 会话？
  *   - 只认真人发的（sender_type === 'user'），bot/应用消息跳过
- *   - @ 了机器人（或 @所有人）的消息归 cc-connect/ACP 那条通道，不写回 GUI
+ *   - @ 了机器人的消息现在也算本桥的（cc-connect 已停用，没有第二条通道了）
+ *   - @所有人 仍然跳过
  *   - 其余普通消息 → GUI 会话
  */
 export function shouldInject(msg, botOpenId) {
   if (msg?.sender?.sender_type !== 'user') return false
   if (msg.deleted) return false
   const mentions = msg.mentions || []
-  if (mentions.some(m => m.id === botOpenId || m.key === '@_all' || m.id === 'all')) return false
+  if (mentions.some(m => m.key === '@_all' || m.id === 'all')) return false
   return true
 }
 
