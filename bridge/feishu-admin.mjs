@@ -3,12 +3,28 @@
 //   node feishu-admin.mjs list
 //   node feishu-admin.mjs create "DSH 镜像"
 
-const APP_ID = 'cli_ab8121342c385cb9'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+
+// App ID 不是密钥，但公开仓库里同样不该留真实值（见提交「代码里不再留真实 App ID」）。
+// 取值顺序：环境变量 → bridge-config.json（本机私有，已 gitignore）。
+function readConfig() {
+  try {
+    return JSON.parse(readFileSync(join(HERE, 'bridge-config.json'), 'utf8').replace(/^\uFEFF/, ''))
+  } catch {
+    return {}
+  }
+}
+const APP_ID = process.env.FEISHU_APP_ID || process.env.DSH_APP_ID || readConfig().feishuAppId || ''
 const BASE = 'https://open.feishu.cn/open-apis'
 
 async function token() {
   const secret = process.env.FEISHU_APP_SECRET
   if (!secret) throw new Error('FEISHU_APP_SECRET 未注入')
+  if (!APP_ID) throw new Error('没有 App ID：设 FEISHU_APP_ID，或在 bridge-config.json 里写 feishuAppId')
   const res = await fetch(`${BASE}/auth/v3/tenant_access_token/internal`, {
     method: 'POST',
     headers: { 'content-type': 'application/json; charset=utf-8' },
