@@ -177,7 +177,28 @@ test('全是非字符串值时返回空串', () => {
 const call = (seq, callId, name = 'read', args = { file_path: 'a/b.txt' }) => rec({
   type: 'tool/call', seq, data: { callId, name, arguments: JSON.stringify(args) },
 })
-const result = (seq, callId, error) => rec({ type: 'tool/result', seq, data: { callId, error } })
+// tool/result 的**真实**形状（2026-12-06 抄自线上会话记录）：
+// id 在 message.toolCallId，成败在 message.isError；data.callId / data.error 根本不存在。
+// 这里以前写成 data:{callId,error}，等于让测试替桥的猜测背书 —— 线上于是每个工具都判「未知」，
+// 卡片永远显示「（0 成功）」。夹具必须抄真实报文，不能抄自己的假设。
+const result = (seq, callId, error) => rec({
+  type: 'tool/result',
+  seq,
+  data: {
+    turn: 1,
+    step: 1,
+    message: {
+      role: 'tool',
+      source: { kind: 'tool', callId },
+      toolCallId: callId,
+      content: [{ type: 'text', text: error || 'ok' }],
+      isError: Boolean(error),
+      id: 'msg-' + seq,
+    },
+    meta: { cwd: 'C:\\work' },
+    sourceEventSeqs: [seq - 1],
+  },
+})
 const withTools = (seq, text) => asstMsg([{ type: 'text', text }, { type: 'tool_call' }], seq)
 
 test('工具调用挂到后面第一条带文字的助手消息上', () => {
@@ -190,6 +211,12 @@ test('工具结果成功 → ok=true；带 error → ok=false', () => {
   assert.equal(okMap.get(3)[0].ok, true)
   const failMap = collectTools([call(1, 'c2'), result(2, 'c2', 'boom'), withTools(3, 'fail')])
   assert.equal(failMap.get(3)[0].ok, false)
+})
+
+test('老式 data.callId / data.error 形状也认（兼容别的实现）', () => {
+  const legacy = rec({ type: 'tool/result', seq: 2, data: { callId: 'c1', error: undefined } })
+  const map = collectTools([call(1, 'c1'), legacy, withTools(3, 'ok')])
+  assert.equal(map.get(3)[0].ok, true)
 })
 
 test('只有调用没有结果时 ok 为 null（还没跑完）', () => {

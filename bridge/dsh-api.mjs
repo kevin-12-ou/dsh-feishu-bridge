@@ -348,8 +348,18 @@ export function collectTools(records) {
       pending.push(t)
       index.set(ev.data.callId, t)
     } else if (ev.type === 'tool/result') {
-      const t = index.get(ev.data.callId)
-      if (t) t.ok = !ev.data.error
+      // DSH 的 tool/result 把 id 放在 message.toolCallId（也有实现放在 data.callId /
+      // message.source.callId），成败在 message.isError —— 不是 data.callId / data.error。
+      // 用错了这两个字段的后果：每个工具都配不上结果，卡片永远显示「（0 成功）」（实测）。
+      const d = ev.data ?? {}
+      const callId = d.callId ?? d.toolCallId ?? d.message?.toolCallId ?? d.message?.source?.callId
+      const t = callId === undefined ? undefined : index.get(callId)
+      if (t) {
+        const isError = typeof d.message?.isError === 'boolean'
+          ? d.message.isError
+          : (d.error != null && d.error !== false)
+        t.ok = !isError
+      }
     } else if (ev.type === 'assistant/message') {
       const blocks = ev.data.message?.content ?? []
       const hasText = blocks.some(c => c.type === 'text' && String(c.text || '').trim())

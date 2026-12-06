@@ -283,7 +283,11 @@ function buildCard2(item, sessionId, title = '', part = '') {
   if (item.tools?.length) {
     const okCount = item.tools.filter(t => t.ok === true).length
     const failCount = item.tools.filter(t => t.ok === false).length
-    const summary = `🛠 ${item.tools.length} 次工具调用` + (failCount ? ` · ${failCount} 失败` : '') + `（${okCount} 成功）`
+    const known = okCount + failCount
+    // 成败还未知（结果事件没配到）就别写「（0 成功）」——那是在撒谎，不是没失败
+    const summary = `🛠 ${item.tools.length} 次工具调用`
+      + (failCount ? ` · ${failCount} 失败` : '')
+      + (known ? `（${okCount} 成功）` : '')
     elements.push({
       tag: 'collapsible_panel',
       expanded: false,
@@ -914,6 +918,10 @@ function format(item) {
 /** 出站：GUI 会话 → 飞书。 */
 // 进程内已推到哪一条：state 写盘万一失败（或被外部改坏），也不会把同一条重推好几遍。
 let lastPushedSeq = 0
+// lastPushedSeq 属于哪一条会话。换会话（GUI 里切、或飞书发 new chat）时必须归零：
+// 新会话的 seq 从 1 数起，拿着旧会话的几千号去比，会把新会话整段过滤掉，
+// 表现成「入站正常、出站一条都不推、日志里连报错都没有」（2026-12-05 实测踩到）。
+let lastPushedSid = null
 
 const MAX_REPLAY = 5 // 状态损坏/回退时，最多补最近 5 条，绝不刷屏
 const MAX_BACKLOG = 50 // 落后超过这么多就直接跳到头部
@@ -975,6 +983,12 @@ async function attachTurnUsage(sid, head, records, fresh) {
 async function pumpOutbound(session, token, chatId, state) {
   const sid = session.sessionId
   const head = headSeq(session)
+
+  if (lastPushedSid !== sid) {
+    if (lastPushedSid) log(`会话换了（${lastPushedSid} -> ${sid}），进程内游标归零`)
+    lastPushedSid = sid
+    lastPushedSeq = 0
+  }
 
   // 游标怎么动由纯函数决定（cursor.mjs）。这里只负责执行 + 记日志。
   const plan = planCursor({
@@ -1371,6 +1385,25 @@ function selfcheck() {
   eq('工具数量对', withTools.includes('2 次工具调用'), true)
   eq('失败数对', withTools.includes('1 失败'), true)
   eq('思考也在面板里', withTools.includes('思考过程'), true)
+
+  // 10b. 成败未知时不能嘴硬说「0 成功」（2026-12-06 群里看到的正是这句）
+  const unknownTools = JSON.stringify(buildCard2({
+    role: 'assistant', text: 'x', time: Date.now(),
+    tools: [{ name: 'pwsh', args: 'ls', ok: null }],
+  }, 'session-abcdef123456', '标题'))
+  eq('成败未知时不显示「0 成功」', unknownTools.includes('0 成功'), false)
+
+  // 10c. 工具结果要能配上 callId：DSH 把 id 放在 message.toolCallId 上，
+  // 成败在 message.isError 里（不是 data.callId / data.error）。
+  const toolRecs = [
+    { event: { type: 'turn/start', seq: 1, data: { turn: 1 } } },
+    { event: { type: 'tool/call', seq: 2, data: { turn: 1, step: 1, callId: 'call_A', name: 'pwsh', arguments: '{"command":"echo 1"}' } } },
+    { event: { type: 'tool/result', seq: 3, data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'call_A', isError: false, content: [{ type: 'text', text: 'ok' }] } } } },
+    { event: { type: 'tool/call', seq: 4, data: { turn: 1, step: 2, callId: 'call_B', name: 'read', arguments: '{"file_path":"a.txt"}' } } },
+    { event: { type: 'tool/result', seq: 5, data: { turn: 1, step: 2, message: { role: 'tool', toolCallId: 'call_B', isError: true, content: [{ type: 'text', text: 'boom' }] } } } },
+    { event: { type: 'assistant/message', seq: 6, data: { turn: 1, step: 3, message: { content: [{ type: 'text', text: '结果如上' }] } } } },
+  ]
+  eq('工具成败按 toolCallId/isError 判', (collectTools(toolRecs).get(6) || []).map(t => t.ok), [true, false])
 
   // 11. 正文超长时的截断边界：飞书卡片放不下 2800 字以上，硬塞会被平台截成乱码
   const exactItem = { role: 'assistant', text: 'x'.repeat(CARD_MAX_CHARS), time: Date.now() }

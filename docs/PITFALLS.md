@@ -288,6 +288,31 @@ error: session session-xxxx… not found in list (连续 1524 次)
 
 ---
 
+## I. 两个「零报错静默失效」（2026-12-05 / 12-06 各踩一次）
+
+同一副面孔：**猜错了会话状态或字段名，程序不报错，结果全丢**。
+
+**35. 换了会话，出站一条都不推（还什么错都不报）**
+群里发 `new chat` 之后，飞书这边像"没回复"：日志里一条 `pushed` 都没有，
+进程死了？没有——入站照常 `inbound accepted`，`lastSeq` 也从 2 一路涨到 222。
+根因是防重推用的进程内游标 `lastPushedSeq`（还停在旧会话的 2066）没跟着换会话归零。
+新会话 seq 从 1 数起，过滤条件 `seq > max(state.lastSeq, lastPushedSeq)` 恒假 →
+整段被当成"已推过"；`fresh` 为空那条分支又把 `lastSeq` 抬到 head，于是"状态看起来一切正常"。
+→ 进程内游标必须和它所属的会话绑在一起（`lastPushedSid`），换会话就归零。
+代价也要认：断掉的那段**补不回来**（`session/page` 只取头部 50 条，窗口已经过去）。
+
+**36. 工具面板永远「（0 成功）」，每条工具前面没有 ✅ 也没有 ❌**
+`tool/result` 配 `tool/call` 时用了 `data.callId`、判成败用了 `data.error`，
+而 DSH 实际发的是 `data.message.toolCallId` + `data.message.isError`：
+`index.get(undefined)` 永远取不到 → 每个工具 `ok` 都是 `null` → 卡片把
+`ok === true` 的个数直接印成"（N 成功）"，于是一律 0。
+→ `callId` 依次回退 `data.callId / data.toolCallId / message.toolCallId /
+message.source.callId`，成败读 `message.isError`；**成败未知时干脆不写"成功数"**。
+更值得记的是：测试夹具当时写的是 `data:{callId,error}`，等于替错误猜测背书，
+所以 31 个测试全绿而线上全错。→ 夹具要抄**真实报文**（从会话记录里抓一段贴进去）。
+
+---
+
 ## 交付前自检清单
 
 - [ ] `node bridge.mjs --selfcheck` 全绿
@@ -298,6 +323,8 @@ error: session session-xxxx… not found in list (连续 1524 次)
 - [ ] 任务"上次结果"= 0（不是 `-196608`）
 - [ ] 重启后 5 分钟内三个守护都起来
 - [ ] 飞书发一句 → 有 OnIt 回执 → 卡片回复
+- [ ] 群里发 `new chat` 换个会话 → 下一句**仍然有卡片**（换会话不该哑掉）
+- [ ] 工具面板里「成功 + 失败」对得上工具总数；对不上时宁可不写成功数
 - [ ] 群里没有 `<system-reminder>` 之类的噪音
 - [ ] 桥挂掉 → 群里有「⚠️ 桥不健康」
 - [ ] 杀掉 supervisor → 看门狗 5 分钟内拉回来
