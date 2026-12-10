@@ -199,6 +199,16 @@ node bridge.mjs --selfcheck       # 31 条断言，不联网
 - 系统提示（`<system-reminder>`）也是 `user/message`，不过滤会往群里推 4KB 的噪音
 - 状态文件合并写反了顺序，导致同一条回复推 3 次
 
+## 配套的 DSH 插件：gui-slash（`plugins/dsh-slash-enter`）
+
+桥管「在飞书里说话」，插件管「在 DSH 桌面窗口里打字」。两个入口共用一个仓库，方便一起改。
+
+- 作用：① 输入框里只打一个 `/` 再回车，不再把字面斜杠当普通消息发给模型；② `/steer <文本>`
+  把这句话以 `steer` 模式直接插进正在跑的这一轮（等价于飞书里"忙的时候自动插话"）。
+- 安装/卸载/已知限制见 [plugins/dsh-slash-enter/README.md](plugins/dsh-slash-enter/README.md)。
+- 自测：`cd plugins/dsh-slash-enter && npm test`（离线跑，不需要 DSH 或浏览器）。
+- 和桥的关系：互不依赖。桥在飞书侧按「忙就 steer、闲就 queue」自动判断；插件只补桌面输入框那两个缺口。
+
 ## 目录
 
 ```
@@ -210,6 +220,7 @@ bridge/          桥本体（零第三方依赖，只用 Node 内置 + 一个 ws
   watchdog.pyw   计划任务每 5 分钟兜底
   tools/         假飞书、端口转发、健康自测（不打扰真人）
 docs/            安装、协议、坑、飞书建应用教程
+plugins/         DSH 桌面端插件（GUI 斜杠增强），独立包，随仓库分发
 ```
 
 ## License

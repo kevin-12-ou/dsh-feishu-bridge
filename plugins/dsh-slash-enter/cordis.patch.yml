@@ -1,0 +1,4 @@
+# dsh-slash-enter bundle patch: inserts its client row into the web roster.
+- insert:
+    - id: slash-enter
+      name: 'dsh-slash-enter'

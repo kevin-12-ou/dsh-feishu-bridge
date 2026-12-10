@@ -1,0 +1,60 @@
+{
+  "name": "dsh-slash-enter",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "DSH Web GUI 斜杠增强：裸 \"/\" + 回车不再把字面斜杠发给模型，并提供 /steer <text> 以 steer 模式把文本插进正在跑的这轮。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "slash-command",
+    "steer"
+  ],
+  "license": "MIT",
+  "author": "kevin-12-ou",
+  "homepage": "https://github.com/kevin-12-ou/dsh-slash-enter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kevin-12-ou/dsh-slash-enter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kevin-12-ou/dsh-slash-enter/issues"
+  },
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node test/harness.mjs"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.1-rc.2"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-input-trigger",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.4"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  }
+}
